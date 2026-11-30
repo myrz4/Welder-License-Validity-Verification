@@ -9,6 +9,7 @@
 #include <ArduinoJson.h>
 #include <time.h>
 #include "config.h"
+#include "logo.h"
 
 TFT_eSPI tft;
 Adafruit_PN532 nfc(PN532_IRQ, PN532_RESET, &Wire);
@@ -50,16 +51,47 @@ bool due(unsigned long now, unsigned long deadline) {
   return static_cast<long>(now - deadline) >= 0;
 }
 
+void drawLogo(const uint16_t *palette, const uint8_t *data, int w, int h, int x, int y) {
+  uint16_t line[LOGO_INTRO_W];
+  tft.setSwapBytes(true);
+  for (int row = 0; row < h; row++) {
+    for (int col = 0; col < w; col += 2) {
+      uint8_t pair = pgm_read_byte(&data[(row * w + col) / 2]);
+      line[col] = pgm_read_word(&palette[pair >> 4]);
+      line[col + 1] = pgm_read_word(&palette[pair & 15]);
+    }
+    tft.pushImage(x, y + row, w, 1, line);
+  }
+}
+
+void headerBar() {
+  const int barHeight = LOGO_HEADER_H + 14;
+  tft.fillRect(0, 0, tft.width(), barHeight, TFT_WHITE);
+  drawLogo(LOGO_HEADER_PALETTE, LOGO_HEADER_DATA, LOGO_HEADER_W, LOGO_HEADER_H,
+           (tft.width() - LOGO_HEADER_W) / 2, 7);
+  tft.fillRect(0, barHeight, tft.width(), 3, 0x510C); // brand purple accent
+}
+
+void introScreen() {
+  tft.fillScreen(TFT_WHITE);
+  drawLogo(LOGO_INTRO_PALETTE, LOGO_INTRO_DATA, LOGO_INTRO_W, LOGO_INTRO_H,
+           (tft.width() - LOGO_INTRO_W) / 2, 80);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(0x510C, TFT_WHITE);
+  tft.drawCentreString("WELDING LICENSE CHECKER", tft.width() / 2, 160, 2);
+}
+
 void screen(const String &heading, const String &line1 = "", const String &line2 = "",
             uint16_t color = TFT_WHITE) {
   tft.fillScreen(TFT_BLACK);
+  headerBar();
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(color, TFT_BLACK);
-  tft.drawCentreString(heading, tft.width() / 2, 35, 2);
-  tft.drawCentreString(line1, tft.width() / 2, 85, 2);
-  tft.drawCentreString(line2, tft.width() / 2, 125, 2);
+  tft.drawCentreString(heading, tft.width() / 2, 72, 2);
+  tft.drawCentreString(line1, tft.width() / 2, 115, 2);
+  tft.drawCentreString(line2, tft.width() / 2, 150, 2);
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-  tft.drawCentreString("VERIFY ID WITH QC", tft.width() / 2, 190, 2);
+  tft.drawCentreString("VERIFY ID WITH QC", tft.width() / 2, 205, 2);
 }
 
 void timedScreen(const String &heading, const String &line1, const String &line2,
@@ -201,6 +233,8 @@ void setup() {
   Serial.begin(115200);
   tft.init();
   tft.setRotation(1);
+  introScreen();
+  delay(2500);
   screen("STARTING", "PRESS BOOT NOW FOR", "WIFI SETUP");
   pinMode(CONFIG_BUTTON, INPUT_PULLUP);
   WiFi.mode(WIFI_STA);
