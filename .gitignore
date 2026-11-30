@@ -1,0 +1,5 @@
+**/bin/
+**/obj/
+firmware/WeldingScanner/config.h
+*.user
+.vs/
