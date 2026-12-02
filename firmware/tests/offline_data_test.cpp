@@ -1,0 +1,87 @@
+#include "../WeldingScanner/OfflineData.h"
+
+#include <cassert>
+#include <cstdio>
+
+struct TextReader {
+  std::string text;
+  size_t offset = 0;
+};
+
+static int readByte(void *context) {
+  TextReader &reader = *static_cast<TextReader *>(context);
+  return reader.offset < reader.text.size()
+      ? static_cast<unsigned char>(reader.text[reader.offset++]) : -1;
+}
+
+static int fileByte(void *context) {
+  FILE *file = static_cast<FILE *>(context);
+  int value = std::fgetc(file);
+  return value == EOF && std::ferror(file) ? -2 : value;
+}
+
+static OfflineCsv::Result parse(const std::string &text, OfflineCsv::RecordConsumer callback,
+                                void *context) {
+  TextReader input{text};
+  OfflineCsv::Reader reader(readByte, &input);
+  return reader.parse(callback, context);
+}
+
+int main(int argc, char **argv) {
+  using OfflineCsv::Result;
+  const std::string header =
+      "ID,WOQT_ID,WelderID,CertType,ExpiryDate,LastWeldDate,"
+      "CertificationStatus,ContinuityStatus,WOQTRecordStatus\n";
+  const std::string rows =
+      "1,W1,ALI,Strip,,,Active,Expired,Current\n"
+      "2,W2,ALI,Zeta,,,Expiring Soon,Active,Current\n"
+      "3,W3,ALI,Strip,,,Expired,Expired,Superseded\n"
+      "4,W4,,Flat Wire,,,Active,Expired,Current\n"
+      "5,W5,ALICE,Other,,,Expired,Active,Current\n";
+  OfflineData::SnapshotCheck check;
+  assert(parse(header + rows, OfflineData::checkRecord, &check) == Result::Ok);
+  assert(check.current == 4 && check.unnamed == 1);
+  OfflineData::SnapshotCheck duplicate;
+  assert(parse(header + rows + "1,W6,BOB,Zeta,,,Active,Active,Current\n",
+               OfflineData::checkRecord, &duplicate) == Result::ConsumerError);
+  OfflineData::SearchContext search;
+  search.query = OfflineData::upperAscii("ali");
+  assert(parse(header + rows, OfflineData::collectNames, &search) == Result::Ok);
+  assert(search.names.size() == 2 && search.names.count("ALI") && search.names.count("ALICE"));
+  OfflineData::LicenseContext licenses;
+  licenses.name = "ALI";
+  assert(parse(header + rows, OfflineData::collectLicenses, &licenses) == Result::Ok);
+  assert(licenses.records.size() == 2);
+  assert(licenses.records[0].certificateStatus == "Active");
+  assert(licenses.records[0].continuityStatus == "Expired");
+  assert(licenses.records[1].certificateStatus == "Expiring Soon");
+  assert(OfflineData::validUid("01020304") && OfflineData::validUid("01020304050607") &&
+         OfflineData::validUid("0102030405060708090A"));
+  assert(!OfflineData::validUid("0102030g") && !OfflineData::validUid("0102"));
+  assert(!OfflineData::printableName("") && !OfflineData::printableName(" ALI"));
+  OfflineData::MappingIndex mappings;
+  assert(mappings.add("01020304", "ALI"));
+  assert(!mappings.add("01020304", "BOB"));
+  assert(!mappings.add("05060708", "ALI"));
+  assert(mappings.add("05060708", "BOB"));
+  std::string many;
+  for (int i = 1; i <= 1500; ++i)
+    many += std::to_string(i) + ",W,ALI,Strip,,,Active,Active,Current\n";
+  OfflineData::SnapshotCheck maximum;
+  assert(parse(header + many, OfflineData::checkRecord, &maximum) == Result::Ok);
+  OfflineData::SnapshotCheck overLimit;
+  assert(parse(header + many + "1501,W,ALI,Strip,,,Active,Active,Current\n",
+               OfflineData::checkRecord, &overLimit) == Result::ConsumerError);
+  if (argc > 1) {
+    FILE *file = std::fopen(argv[1], "rb");
+    assert(file);
+    OfflineData::SnapshotCheck imported;
+    OfflineCsv::Reader reader(fileByte, file);
+    assert(reader.parse(OfflineData::checkRecord, &imported) == Result::Ok);
+    assert(imported.current > 0);
+    std::fclose(file);
+    std::printf("Validated %zu rows, %zu current, %zu unlinked.\n",
+                imported.ids.size(), imported.current, imported.unnamed);
+  }
+  std::puts("Offline record tests passed.");
+}

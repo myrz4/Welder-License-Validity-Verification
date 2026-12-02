@@ -1,14 +1,20 @@
 #include <Arduino.h>
+#include <Adafruit_PN532.h>
+#include <TFT_eSPI.h>
+#include <ArduinoJson.h>
+#include "config.h"
+
+#ifndef SCANNER_OFFLINE
+#define SCANNER_OFFLINE 0
+#endif
+
+#if !SCANNER_OFFLINE
 #include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <WiFiManager.h>
-#include <Adafruit_PN532.h>
-#include <TFT_eSPI.h>
-#include <ArduinoJson.h>
 #include <time.h>
-#include "config.h"
 #include "logo.h"
 
 TFT_eSPI tft;
@@ -341,3 +347,4 @@ void loop() {
     }
   }
 }
+#endif

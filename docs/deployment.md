@@ -9,13 +9,18 @@ The scanner is a lookup aid: QC must independently verify the person's identity
 and qualification for the specific process, material, position and job.
 UID-only cards are cloneable. TLS and an API key do not change that.
 
-The implementation supports one List row per employee and one 4- or 7-byte
-ISO 14443-A UID per row. Ten-byte UIDs, random/changing UIDs, ISO 14443-B,
-other card technologies, multiple certificates per employee, revocation
-registries, job-specific qualifications and offline approvals are not
-implemented. Confirm compatibility with real cards before rollout. Multiple
-qualifications require a separately designed selection/authorization model;
-do not discard records to fit this example.
+The online API supports one List row per employee and one 4- or 7-byte UID per
+row. The separate offline mode displays multiple current CSV rows per name and
+accepts 4-, 7- or 10-byte fixed ISO 14443-A UIDs. Neither mode supports
+random/changing UIDs, other card technologies, revocation registries or
+job-specific authorization. Confirm compatibility with actual cards.
+
+Offline statuses are copied from the export and are not recalculated, even
+after a certificate or continuity actually expires. The device has no way to
+detect an old export. QC must check the current authoritative records and
+identity independently. A name is not a unique identifier; the offline mode
+cannot distinguish two people with the same name and may display both people's
+records together. Resolve such cases outside the scanner before use.
 
 ## 2. Wiring
 
@@ -51,7 +56,102 @@ directly to the ESP32. Use a regulated supply sized for Wi-Fi current and all
 modules, and common ground. A breadboard is for prototyping only; use protected,
 enclosed, mechanically secure wiring for deployment.
 
-## 3. Microsoft List setup
+## 3. Offline scanner setup
+
+The offline mode is a prototype and requires hardware acceptance testing before
+use. It does not require the API, internet, NTP or a real-time clock. Wi-Fi is
+enabled only while an administrator opens the local maintenance portal.
+
+1. Use the ST7789 and HR2046 wiring described in section 6, plus the PN532
+   wiring in section 2. Install `Adafruit PN532`, `Adafruit BusIO`, `TFT_eSPI`,
+   `XPT2046_Touchscreen` and ArduinoJson 7.x (compiled with 7.4.3; 6.x has
+   not been tested for offline mode). Configure
+   TFT_eSPI for the actual display and shared SPI pins. Check the Durian board
+   pinout and conflicts before wiring. T_IRQ is not required by the scanner;
+   the touchscreen is polled.
+2. In `firmware\WeldingScanner\config.h`, set `SCANNER_OFFLINE` to `1`, set
+   `OFFLINE_ADMIN_PIN` to a unique 6-10 digit PIN and `OFFLINE_AP_PASSWORD` to
+   a unique 12-63 character Wi-Fi password. Do not commit or share the file.
+   Keep the existing PN532, setup button and buzzer pin settings correct.
+   The online API settings are unused in offline mode. The PIN and Wi-Fi
+   password do not protect against a person with physical access to unprotected
+   flash or the USB programming port.
+3. Select the ESP32-S3 board, actual 16 MB flash size, OPI PSRAM if present,
+   and a partition scheme with a LittleFS-compatible `spiffs` data partition
+   large enough for both old and new CSV files plus mappings. For example,
+   `No OTA (2MB APP/2MB SPIFFS)` was used for compilation; there is no OTA
+   update slot. Keep the same partition layout on later uploads and set
+   **Erase All Flash Before Sketch Upload** to Disabled. Changing the layout,
+   erasing flash or formatting the partition may destroy mappings and CSV.
+4. LittleFS must be initialized once. **Only on a new, empty partition**, set
+   `OFFLINE_FORMAT_IF_UNMOUNTABLE` to `1`, upload and start the firmware, then
+   set it back to `0` and upload again without erasing flash. This can erase
+   data when the partition cannot be mounted. Never use it to recover a
+   damaged partition containing mappings; restore from a backup instead.
+   With the flag off, a mount failure stops the scanner without formatting.
+5. On first startup, use the stylus to tap the four calibration crosses.
+   Calibration is saved in NVS. To recalibrate, press BOOT after the STARTING
+   screen appears, or use the admin menu. Never hold GPIO0 low during reset.
+6. On the touchscreen, select **ADMIN**, enter the PIN and choose **IMPORT /
+   BACKUP**. Connect a phone or computer to the displayed access point using
+   the configured Wi-Fi password. Open the IP address displayed on the screen
+   (normally `http://192.168.4.1`), log in as `admin` with the PIN, and upload
+   the original SP_WOQT CSV, with or without the Microsoft Lists schema line.
+   The portal lasts 10 minutes or until stopped on the touchscreen. It uses
+   HTTP, not end-to-end TLS: perform maintenance only in a controlled location
+   with trusted devices, and disconnect afterward.
+7. Export a complete, unfiltered List view with the required columns `ID`,
+   `WOQT_ID`, `WelderID`, `CertType`, `ExpiryDate`, `LastWeldDate`,
+   `CertificationStatus`, `ContinuityStatus`, and `WOQTRecordStatus`. The
+   scanner uses the two imported status values and displays every `Current`
+   row for the mapped name, including certificate types beyond the original
+   four. `Superseded` rows are not displayed. Missing or unsupported names
+   cannot be registered and are counted on the home screen. CSVs larger than
+   1 MiB, more than 1,500 rows, nonnumeric or duplicate row IDs, invalid
+   statuses and malformed rows are rejected.
+   Upload failure leaves the prior snapshot in place. The device cannot
+   determine whether a valid export is complete, current or trustworthy.
+8. Select **REGISTER CARD**, search the name, select and confirm it after
+   verifying identity, then scan the fixed-UID card. Each name and card can
+   have only one link. Use **REMOVE CARD**, search the saved name and confirm
+   before replacing a card; the old card is not required. Name changes require
+   manual removal and re-registration; do not automatically associate similar
+   names. Scanning shows one qualification
+   at a time; use PREV/NEXT to view the rest. The displayed statuses can be
+   stale and are not authorization.
+9. From the portal, download the mappings backup after changes and store it
+   securely. Type `RESTORE` to replace all existing mappings after validation. CSV
+   imports do not replace mappings; a restored mapping whose exact name is
+   absent from the current CSV produces no result. Protect flash and backups
+   as personal data. A factory reset, flash erase, partition change, hardware
+   failure, or incorrect restore can lose data.
+
+Test imports (including failed and interrupted uploads), backup/restore, power
+cycles, duplicate and changed names, 4/7/10-byte cards, absent reader, card
+removal, touch calibration and all displayed statuses on the actual device.
+Validate the sample CSV and the List's status-refresh procedure with QC before
+operational use. USB-drive import is not implemented.
+
+### microSD import and backup (optional)
+
+The board's SD slot is SPI with CS=GPIO10, MOSI=11, SCK=12, MISO=13. These
+share the display's bus, and GPIO10 is also the display's default chip select,
+so the display and card would both respond. To use SD:
+
+1. Move the display CS wire to a free GPIO (for example 38) and set `TFT_CS`
+   to the same number in TFT_eSPI's `User_Setup.h`. Check that the pin is free.
+2. In `config.h` set `OFFLINE_SD_IMPORT` to `1` (`OFFLINE_SD_CS_PIN` stays 10).
+   The build stops with an error if the SD chip select equals the display or
+   touch chip select.
+3. Put the CSV (`.csv`) or a mappings backup (`.json`) in the card root, FAT32
+   formatted. In **ADMIN > SD CARD IMPORT / BACKUP** choose the action, select
+   the file and confirm. Files go through the same validation as Wi-Fi
+   uploads; a failed import keeps the previous data. **SAVE MAPPINGS BACKUP**
+   writes `mappings-backup.json` and replaces any older file of that name.
+   Treat the card as containing personal data and remove it after use.
+Not hardware-tested.
+
+## 4. Microsoft List setup (online mode)
 
 The provided links may point to a personal OneDrive-hosted site. Confirm
 ownership, long-term availability, tenant policies and service-account access.
@@ -84,7 +184,7 @@ explicitly, not truncated blindly. Certificate expiry is inclusive; ensure
 record owners calculate the three-year expiry in accordance with the governing
 standard and any special restrictions.
 
-## 4. Entra ID and API
+## 5. Entra ID and API (online mode)
 
 1. Install the .NET 10 SDK and runtime on the host. Create an Entra application,
    record tenant ID and client ID, and create a confidential client credential.
@@ -140,7 +240,7 @@ standard and any special restrictions.
    List/identity/invalid-record error. Database errors are deliberately not
    disclosed to clients. No status is returned on failure.
 
-## 5. Arduino configuration
+## 6. Arduino configuration (online mode)
 
 1. Install the ESP32 board package in Arduino IDE and select the correct
    ESP32-S3 board, flash/PSRAM settings and serial port. Install `Adafruit
@@ -177,11 +277,25 @@ standard and any special restrictions.
    and `TFT_RGB_ORDER TFT_BGR`; verify colors on the actual panel.
    TFT_eSPI's setup is shared with other sketches.
    `firmware\HardwareDiagnostic\HardwareDiagnostic.ino` separately tests the
-   display and PN532 without Wi-Fi or API configuration; card detection in
-   that sketch is not verification. Uploading it replaces the scanner firmware,
-   which must be uploaded again after testing.
+   display, touch panel and PN532 without Wi-Fi or API configuration. Scanned
+   ISO 14443-A card UIDs are shown on the display and serial monitor in
+   hexadecimal; card detection in that sketch is not verification. Install the
+   `XPT2046_Touchscreen` library for the diagnostic. For the pictured HR2046
+   touch panel, connect T_CLK to GPIO12, T_DIN to GPIO11, T_DO to GPIO13,
+   T_CS to GPIO16 and T_IRQ to GPIO17; the first three share the TFT SPI bus.
+   Check these assignments against the board schematic before wiring, power
+   off before changing connections, and use 3.3 V logic. The TFT_eSPI setup
+   must use the matching TFT SPI pins above, with a separate TFT CS on GPIO10.
+   The touch diagnostic polls pressure and reports uncalibrated X/Y, pressure,
+   and IRQ on the screen and at 115200 baud for 15 seconds before starting the
+   existing PN532 tests. Press and move a stylus across the panel: coordinates
+   should change, and IRQ should normally go LOW on touch and HIGH on release.
+   Static or implausible readings, or IRQ staying HIGH, warrant checking wiring;
+   this is not a calibrated touch-position test. Reset to repeat. Uploading
+   the diagnostic replaces the scanner firmware, which must be uploaded again
+   after testing.
 3. Copy `firmware\WeldingScanner\config.example.h` to `config.h` in the same
-   folder. Set the HTTPS origin without a trailing slash, API key, unique
+   folder. Set `SCANNER_OFFLINE` to `0`, the HTTPS origin without a trailing slash, API key, unique
    8–63-character setup-AP password, correct pins and a valid PEM root CA for
    the API TLS chain. The CA is public, not a private key. Store firmware
    configuration securely. Device URL, key, password and trust anchor must be
@@ -222,7 +336,7 @@ flowchart TD
   K --> E
 ```
 
-## 6. Tests and acceptance
+## 7. Tests and acceptance
 
 Run `dotnet run --project backend\Welding.Tests\Welding.Tests.csproj` from the
 project root. The test executable covers continuity/expiry boundaries,
@@ -250,7 +364,7 @@ records, and token reuse. Run a real deployment test with non-production data:
 5. Have QC, IT, security and the welding authority approve the result before
    operational use. Document limitations and train operators.
 
-## 7. Maintenance
+## 8. Maintenance
 
 Assign an owner; monitor service availability and aggregate error counts
 without recording personal data or card UIDs. Keep List data current, review

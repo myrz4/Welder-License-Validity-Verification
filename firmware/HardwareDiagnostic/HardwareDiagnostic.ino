@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include <Adafruit_PN532.h>
 #include <TFT_eSPI.h>
+#include <XPT2046_Touchscreen.h>
 #include <driver/i2c_master.h>
 
 constexpr int PN532_SDA = 8;
@@ -9,11 +10,61 @@ constexpr int PN532_SCL = 9;
 constexpr int PN532_IRQ = 4;
 constexpr int PN532_RESET = 5;
 constexpr int BUZZER_PIN = 21;
+constexpr int TOUCH_CS_PIN = 16;
+constexpr int TOUCH_IRQ_PIN = 17;
+constexpr unsigned long TOUCH_TEST_MS = 15000;
 
 TFT_eSPI tft;
+// Poll pressure independently of IRQ so a disconnected IRQ can still be diagnosed.
+XPT2046_Touchscreen touch(TOUCH_CS_PIN);
 Adafruit_PN532 nfc(PN532_IRQ, PN532_RESET, &Wire);
 bool readerReady = false;
 unsigned long retryAt = 0;
+
+void testTouch() {
+  pinMode(TOUCH_IRQ_PIN, INPUT_PULLUP);
+  if (!touch.begin(tft.getSPIinstance())) {
+    Serial.println("Touch SPI initialization failed.");
+    tft.fillScreen(TFT_BLACK);
+    tft.drawString("TOUCH INIT FAILED", 10, 10, 2);
+    delay(3000);
+    return;
+  }
+  touch.setRotation(1);
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.drawString("TOUCH TEST - 15 SEC", 10, 10, 2);
+  tft.drawString("Press and move stylus", 10, 35, 2);
+  tft.drawString("Then PN532 test starts", 10, 60, 2);
+  Serial.println("Touch test for 15 seconds: press and move across the screen.");
+  Serial.println("Raw coordinates are uncalibrated; IRQ should be LOW when pressed.");
+
+  bool wasPressed = false;
+  int previousIrq = -1;
+  unsigned long started = millis();
+  while (millis() - started < TOUCH_TEST_MS) {
+    bool pressed = touch.touched();
+    int irq = digitalRead(TOUCH_IRQ_PIN);
+    if (pressed) {
+      TS_Point point = touch.getPoint();
+      tft.fillRect(0, 90, tft.width(), 70, TFT_BLACK);
+      tft.drawString("X: " + String(point.x) + " Y: " + String(point.y), 10, 90, 2);
+      tft.drawString("Pressure: " + String(point.z), 10, 115, 2);
+      tft.drawString(irq == LOW ? "IRQ: LOW" : "IRQ: HIGH", 10, 140, 2);
+      Serial.printf("Touch raw X=%d Y=%d pressure=%d IRQ=%s\n",
+                    point.x, point.y, point.z, irq == LOW ? "LOW" : "HIGH");
+    } else if (wasPressed || irq != previousIrq) {
+      tft.fillRect(0, 90, tft.width(), 70, TFT_BLACK);
+      tft.drawString("No touch", 10, 90, 2);
+      tft.drawString(irq == LOW ? "IRQ: LOW" : "IRQ: HIGH", 10, 140, 2);
+      Serial.printf("No touch; IRQ=%s\n", irq == LOW ? "LOW" : "HIGH");
+    }
+    wasPressed = pressed;
+    previousIrq = irq;
+    delay(100);
+  }
+  Serial.println("Touch test finished; starting PN532 diagnostics.");
+}
 
 void readerStatus(const char *message) {
   tft.fillRect(0, 60, tft.width(), 45, TFT_BLACK);
@@ -91,13 +142,15 @@ bool waitReady(uint32_t timeoutMs) {
   return false;
 }
 
-void readFrame(uint8_t *buffer, uint8_t length) {
+uint8_t readFrame(uint8_t *buffer, uint8_t length) {
   uint8_t got = Wire.requestFrom(static_cast<uint8_t>(PN532_I2C_ADDRESS), static_cast<uint8_t>(length));
   for (uint8_t i = 0; i < got && i < length; i++) buffer[i] = Wire.read();
+  return got;
 }
 
 // Sends one PN532 command and returns a short stage report; response bytes go to rx (rx[0] is the ready byte).
-String exchange(const uint8_t *data, uint8_t length, uint8_t *rx) {
+String exchange(const uint8_t *data, uint8_t length, uint8_t *rx, uint8_t &rxLength) {
+  rxLength = 0;
   uint8_t checksum = 0;
   Wire.beginTransmission(PN532_I2C_ADDRESS);
   const uint8_t header[] = {0x00, 0x00, 0xFF, length, static_cast<uint8_t>(~length + 1)};
@@ -109,13 +162,15 @@ String exchange(const uint8_t *data, uint8_t length, uint8_t *rx) {
   Wire.write(static_cast<uint8_t>(~checksum + 1));
   Wire.write(static_cast<uint8_t>(0x00));
   uint8_t writeStatus = Wire.endTransmission();
+  if (writeStatus != 0) return "w" + String(writeStatus) + " failed";
   if (!waitReady(200)) return "w" + String(writeStatus) + " no ack";
 
   uint8_t ack[7] = {};
   readFrame(ack, sizeof(ack));
   bool ackOk = ack[1] == 0x00 && ack[2] == 0x00 && ack[3] == 0xFF && ack[4] == 0x00 && ack[5] == 0xFF;
   if (!waitReady(500)) return "w" + String(writeStatus) + " ack" + String(ackOk) + " no data";
-  readFrame(rx, 21);
+  uint8_t got = readFrame(rx, 32);
+  if (ackOk) rxLength = got;
   return "w" + String(writeStatus) + " ack" + String(ackOk) + " ok " + String(rx[8], HEX);
 }
 
@@ -124,6 +179,8 @@ void setup() {
   delay(3000);
   Serial.println("\nHardware diagnostic: card reads do not verify qualifications.");
 
+  pinMode(TOUCH_CS_PIN, OUTPUT);
+  digitalWrite(TOUCH_CS_PIN, HIGH);
   tft.init();
   tft.fillScreen(TFT_RED);
   delay(1000);
@@ -138,6 +195,10 @@ void setup() {
   tft.drawString("No verification", 10, 35, 2);
   Serial.println("Display test: red, green, blue, then text.");
 
+  testTouch();
+  tft.fillScreen(TFT_BLACK);
+  tft.drawString("HARDWARE TEST", 10, 10, 2);
+  tft.drawString("No verification", 10, 35, 2);
   testSignalLines();
   if (!Wire.begin(PN532_SDA, PN532_SCL, 10000)) {
     Serial.println("I2C bus initialization failed.");
@@ -194,9 +255,10 @@ void loop() {
   static unsigned long polls = 0, cards = 0;
   static bool configured = false;
   uint8_t rx[32] = {};
+  uint8_t rxLength = 0;
   if (!configured) {
     const uint8_t rfConfig[] = {0xD4, 0x32, 0x05, 0xFF, 0x01, 0x02};
-    String stage = exchange(rfConfig, sizeof(rfConfig), rx);
+    String stage = exchange(rfConfig, sizeof(rfConfig), rx, rxLength);
     configured = true;
     tft.setTextColor(TFT_YELLOW, TFT_BLACK);
     tft.drawString("RF " + stage + "          ", 10, 140, 2);
@@ -204,17 +266,39 @@ void loop() {
   }
 
   const uint8_t inList[] = {0xD4, 0x4A, 0x01, 0x00};
-  String stage = exchange(inList, sizeof(inList), rx);
+  String stage = exchange(inList, sizeof(inList), rx, rxLength);
   polls++;
-  bool found = rx[6] == 0xD5 && rx[7] == 0x4B && rx[8] >= 1;
+  bool found = rxLength >= 9 && rx[6] == 0xD5 && rx[7] == 0x4B && rx[8] >= 1;
   if (found) cards++;
   tft.setTextColor(TFT_YELLOW, TFT_BLACK);
   tft.drawString(String("Polls ") + polls + " Cards " + cards + "   ", 10, 90, 2);
   tft.drawString(stage + "          ", 10, 115, 2);
   if (found) {
-    Serial.print("Card detected. UID length: ");
-    Serial.println(rx[12]);
+    // InListPassiveTarget: Tg, SENS_RES, SEL_RES, NFCID length, then NFCID.
+    if (rxLength < 14 || (rx[13] != 4 && rx[13] != 7 && rx[13] != 10) ||
+        rxLength < 14 + rx[13] || rx[4] < 8 + rx[13] ||
+        rx[0] != 0x01 || rx[1] != 0x00 || rx[2] != 0x00 || rx[3] != 0xFF ||
+        static_cast<uint8_t>(rx[4] + rx[5]) != 0) {
+      Serial.println("Card detected, but the UID response is invalid or incomplete.");
+      tft.fillRect(0, 170, tft.width(), 45, TFT_BLACK);
+      readerStatus("INVALID UID RESPONSE");
+      delay(1500);
+      readerStatus("READY - SCAN CARD");
+      return;
+    }
+
+    String uid;
+    const char hex[] = "0123456789ABCDEF";
+    for (uint8_t i = 0; i < rx[13]; i++) {
+      uid += hex[rx[14 + i] >> 4];
+      uid += hex[rx[14 + i] & 15];
+    }
+    Serial.print("Card UID: ");
+    Serial.println(uid);
     readerStatus("CARD DETECTED");
+    tft.fillRect(0, 170, tft.width(), 60, TFT_BLACK);
+    tft.drawString("UID:", 10, 170, 2);
+    tft.drawString(uid, 10, 195, 2);
     beep();
     delay(1500);
     readerStatus("READY - SCAN CARD");
