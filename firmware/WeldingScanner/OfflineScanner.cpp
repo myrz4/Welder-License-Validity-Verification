@@ -23,6 +23,7 @@
 #include "OfflineCsv.h"
 #include "OfflineData.h"
 #include "OfflineNfc.h"
+#include "Logo.h"
 
 #ifndef OFFLINE_ADMIN_PIN
 #define OFFLINE_ADMIN_PIN ""
@@ -246,17 +247,57 @@ bool validCalibration(const Calibration &c) {
 
 void title(const char *text) {
   display.fillScreen(TFT_BLACK);
+  display.fillRect(0, 0, 320, 25, TFT_WHITE);
+  display.setSwapBytes(true);
+  display.pushImage(4, 2, LOGO_WIDTH, LOGO_HEIGHT, LOGO_DATA);
+  display.setTextDatum(MR_DATUM);
+  display.setTextColor(0x5148, TFT_WHITE);
+  display.drawString(text, 314, 13, 1);
   display.setTextDatum(TL_DATUM);
   display.setTextColor(TFT_WHITE, TFT_BLACK);
-  display.drawString(text, 8, 8, 2);
 }
 
+constexpr uint16_t COLOR_BRAND = 0x6971;
+constexpr uint16_t COLOR_NEUTRAL = 0x31A6;
+constexpr uint16_t COLOR_DANGER = 0xC986;
+constexpr uint16_t COLOR_OK = 0x0580;
+constexpr uint16_t COLOR_WARN = 0xFD20;
+
 void button(int x, int y, int w, int h, const String &text) {
-  display.drawRect(x, y, w, h, TFT_WHITE);
-  display.setTextColor(TFT_WHITE, TFT_BLACK);
+  uint16_t color = COLOR_BRAND;
+  if (text == "REMOVE" || text == "STOP WIFI") color = COLOR_DANGER;
+  else if (text.length() <= 1 || text == "CANCEL" || text == "BACK" || text == "EXIT" ||
+           text == "PREV" || text == "NEXT" || text == "CLR" || text == "DONE" ||
+           text == "ADMIN") color = COLOR_NEUTRAL;
+  display.fillRoundRect(x, y, w, h, 6, color);
+  display.setTextColor(TFT_WHITE, color);
   display.setTextDatum(MC_DATUM);
   display.drawString(text, x + w / 2, y + h / 2, 2);
   display.setTextDatum(TL_DATUM);
+  display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
+
+void listRow(int y, const String &label) {
+  display.fillRoundRect(8, y, 300, 30, 6, COLOR_NEUTRAL);
+  display.setTextColor(TFT_WHITE, COLOR_NEUTRAL);
+  display.setTextDatum(ML_DATUM);
+  display.drawString(label, 14, y + 15, 2);
+  display.setTextDatum(TL_DATUM);
+  display.setTextColor(TFT_WHITE, TFT_BLACK);
+}
+
+void statusBox(int x, int y, int w, const char *label, const String &status) {
+  uint16_t color = status == "Active" ? COLOR_OK
+                   : status == "Expiring Soon" ? COLOR_WARN
+                   : status == "Expired" ? COLOR_DANGER : COLOR_NEUTRAL;
+  uint16_t text = status == "Expiring Soon" ? TFT_BLACK : TFT_WHITE;
+  display.fillRoundRect(x, y, w, 52, 6, color);
+  display.setTextColor(text, color);
+  display.setTextDatum(TC_DATUM);
+  display.drawString(label, x + w / 2, y + 7, 1);
+  display.drawString(status, x + w / 2, y + 26, 2);
+  display.setTextDatum(TL_DATUM);
+  display.setTextColor(TFT_WHITE, TFT_BLACK);
 }
 
 void message(const String &heading, const String &line1, const String &line2 = "") {
@@ -585,12 +626,20 @@ void drawScreen() {
   switch (mode) {
     case ScreenMode::Home:
       title("OFFLINE WELDER SCANNER");
-      display.drawString(readerReady ? "SCAN CARD" : "READER ERROR", 8, 48, 2);
-      display.drawString(snapshotReady ? "CSV SNAPSHOT - NOT LIVE" : "NO VALID CSV - IMPORT", 8, 80, 2);
-      if (snapshotReady && snapshotUnusable)
-        display.drawString(String(snapshotUnusable) + " RECORDS NOT LINKABLE", 8, 99, 1);
+      display.drawRoundRect(130, 34, 60, 38, 5, TFT_WHITE);
+      display.fillRect(138, 44, 14, 10, COLOR_WARN);
+      display.drawFastHLine(138, 62, 40, TFT_LIGHTGREY);
+      display.setTextDatum(MC_DATUM);
+      display.setTextColor(readerReady ? TFT_WHITE : COLOR_DANGER, TFT_BLACK);
+      display.drawString(readerReady ? "TAP CARD TO SCAN" : "READER ERROR", 160, 98, 4);
+      display.fillRoundRect(8, 120, 304, 24, 6, snapshotReady ? COLOR_OK : COLOR_DANGER);
+      display.setTextColor(TFT_WHITE, snapshotReady ? COLOR_OK : COLOR_DANGER);
+      display.drawString(snapshotReady ? "CSV DATA LOADED (SNAPSHOT)" : "NO VALID CSV - IMPORT NEEDED", 160, 132, 2);
       display.setTextColor(TFT_YELLOW, TFT_BLACK);
-      display.drawString("VERIFY ID AND STATUS WITH QC", 8, 120, 1);
+      if (snapshotReady && snapshotUnusable)
+        display.drawString(String(snapshotUnusable) + " RECORDS NOT LINKABLE", 160, 153, 1);
+      display.drawString("SNAPSHOT, NOT LIVE - VERIFY ID AND STATUS WITH QC", 160, 168, 1);
+      display.setTextDatum(TL_DATUM);
       button(65, 185, 190, 40, "ADMIN");
       break;
     case ScreenMode::Pin: {
@@ -628,10 +677,9 @@ void drawScreen() {
       for (size_t i = 0; i < 4; ++i) {
         size_t index = namesPage * 4 + i;
         if (index >= matchingNames.size()) break;
-        button(8, 38 + i * 32, 300, 30, "");
         String label = displayText(matchingNames[index]);
-        if (label.length() > 48) label = label.substring(0, 45) + "...";
-        display.drawString(label, 12, 47 + i * 32, 1);
+        if (label.length() > 34) label = label.substring(0, 31) + "...";
+        listRow(38 + i * 32, label);
       }
       button(8, 180, 94, 44, "PREV");
       button(112, 180, 94, 44, "BACK");
@@ -661,20 +709,30 @@ void drawScreen() {
       break;
     case ScreenMode::Licenses: {
       title("CSV SNAPSHOT - NOT LIVE");
-      wrappedName(selectedName, 30);
+      String name = displayText(selectedName.c_str());
+      if (name.length() > 68) name = name.substring(0, 65) + "...";
+      display.drawString(name.substring(0, 34), 8, 28, 2);
+      if (name.length() > 34) display.drawString(name.substring(34, 68), 8, 44, 2);
       const OfflineCsv::Record &record = licenses[licensePage];
       String type = displayText(record.type);
       String license = displayText(record.licenseId);
       if (license.indexOf('?') >= 0) license = "[CHECK ID WITH QC]";
-      if (type.length() > 45) type = type.substring(0, 42) + "...";
-      if (license.length() > 45) license = license.substring(0, 42) + "...";
-      display.drawString("TYPE: " + type, 8, 62, 1);
-      display.drawString("WOQT: " + license, 8, 80, 1);
-      display.drawString("CERT: " + displayText(record.certificateStatus), 8, 103, 2);
-      display.drawString("CONT: " + displayText(record.continuityStatus), 8, 130, 2);
+      if (type.length() > 32) type = type.substring(0, 29) + "...";
+      if (license.length() > 32) license = license.substring(0, 29) + "...";
+      display.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+      display.drawString("TYPE", 8, 68, 1);
+      display.drawString("WOQT", 8, 86, 1);
+      display.setTextColor(TFT_WHITE, TFT_BLACK);
+      display.drawString(type, 48, 64, 2);
+      display.drawString(license, 48, 82, 2);
+      statusBox(8, 106, 150, "CERTIFICATE", displayText(record.certificateStatus));
+      statusBox(162, 106, 150, "CONTINUITY", displayText(record.continuityStatus));
       display.setTextColor(TFT_YELLOW, TFT_BLACK);
-      display.drawString("MAY BE OUTDATED - VERIFY WITH QC", 8, 157, 1);
-      display.drawString(String(licensePage + 1) + "/" + String(licenses.size()), 265, 158, 1);
+      display.drawString("MAY BE OUTDATED - VERIFY WITH QC", 8, 166, 1);
+      display.setTextDatum(TR_DATUM);
+      display.setTextColor(TFT_WHITE, TFT_BLACK);
+      display.drawString(String(licensePage + 1) + "/" + String(licenses.size()), 312, 166, 1);
+      display.setTextDatum(TL_DATUM);
       button(8, 185, 94, 42, "PREV");
       button(112, 185, 94, 42, "DONE");
       button(216, 185, 94, 42, "NEXT");
@@ -702,10 +760,9 @@ void drawScreen() {
       for (size_t i = 0; i < 4; ++i) {
         size_t index = sdPage * 4 + i;
         if (index >= sdFiles.size()) break;
-        button(8, 38 + i * 32, 300, 30, "");
-        String label = sdFiles[index];
-        if (label.length() > 48) label = label.substring(0, 45) + "...";
-        display.drawString(displayText(label.c_str()), 12, 47 + i * 32, 1);
+        String label = displayText(sdFiles[index].c_str());
+        if (label.length() > 34) label = label.substring(0, 31) + "...";
+        listRow(38 + i * 32, label);
       }
       button(8, 180, 94, 44, "PREV");
       button(112, 180, 94, 44, "BACK");
