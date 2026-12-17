@@ -44,26 +44,40 @@ int main(int argc, char **argv) {
   OfflineData::SnapshotCheck duplicate;
   assert(parse(header + rows + "1,W6,BOB,Zeta,,,Active,Active,Current\n",
                OfflineData::checkRecord, &duplicate) == Result::ConsumerError);
-  OfflineData::SearchContext search;
-  search.query = OfflineData::upperAscii("ali");
-  assert(parse(header + rows, OfflineData::collectNames, &search) == Result::Ok);
-  assert(search.names.size() == 2 && search.names.count("ALI") && search.names.count("ALICE"));
   OfflineData::LicenseContext licenses;
-  licenses.name = "ALI";
+  licenses.name = " ali ";
   assert(parse(header + rows, OfflineData::collectLicenses, &licenses) == Result::Ok);
   assert(licenses.records.size() == 2);
   assert(licenses.records[0].certificateStatus == "Active");
   assert(licenses.records[0].continuityStatus == "Expired");
   assert(licenses.records[1].certificateStatus == "Expiring Soon");
+  OfflineData::SnapshotCheck trimmed;
+  assert(parse(header + "1,W1,  Alice  ,Other,,,Active,Active,Current\n",
+               OfflineData::checkRecord, &trimmed) == Result::Ok);
+  assert(trimmed.unnamed == 0);
+  OfflineData::LicenseContext trimmedLicense;
+  trimmedLicense.name = "alice";
+  assert(parse(header + "1,W1,  Alice  ,Other,,,Active,Active,Current\n",
+               OfflineData::collectLicenses, &trimmedLicense) == Result::Ok);
+  assert(trimmedLicense.records.size() == 1);
+  OfflineData::LicenseContext ambiguous;
+  ambiguous.name = "ALI";
+  assert(parse(header + rows + "6,W6,Ali,Other,,,Active,Active,Current\n",
+               OfflineData::collectLicenses, &ambiguous) == Result::ConsumerError);
+  assert(ambiguous.ambiguous);
   assert(OfflineData::validUid("01020304") && OfflineData::validUid("01020304050607") &&
          OfflineData::validUid("0102030405060708090A"));
   assert(!OfflineData::validUid("0102030g") && !OfflineData::validUid("0102"));
+  assert(OfflineData::spreadsheetUid("0CC3EF00") == "00EFC30C");
+  assert(OfflineData::spreadsheetUid("C34D0E27") == "270E4DC3");
+  assert(OfflineData::spreadsheetUid("D50AF000") == "00F00AD5");
+  assert(OfflineData::spreadsheetUid("01020304050607") == "01020304050607");
   assert(!OfflineData::printableName("") && !OfflineData::printableName(" ALI"));
   OfflineData::MappingIndex mappings;
   assert(mappings.add("01020304", "ALI"));
   assert(!mappings.add("01020304", "BOB"));
-  assert(!mappings.add("05060708", "ALI"));
-  assert(mappings.add("05060708", "BOB"));
+  assert(mappings.add("05060708", "ALI"));
+  assert(!mappings.add("05060708", "BOB"));
   std::string many;
   for (int i = 1; i <= 1500; ++i)
     many += std::to_string(i) + ",W,ALI,Strip,,,Active,Active,Current\n";

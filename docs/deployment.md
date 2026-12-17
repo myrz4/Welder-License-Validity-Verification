@@ -87,7 +87,8 @@ enabled only while an administrator opens the local maintenance portal.
    `OFFLINE_FORMAT_IF_UNMOUNTABLE` to `1`, upload and start the firmware, then
    set it back to `0` and upload again without erasing flash. This can erase
    data when the partition cannot be mounted. Never use it to recover a
-   damaged partition containing mappings; restore from a backup instead.
+   damaged partition containing data; recover or replace it and re-import the
+   CSV and badge workbook instead.
    With the flag off, a mount failure stops the scanner without formatting.
 5. On first startup, use the stylus to tap the four calibration crosses.
    Calibration is saved in NVS. To recalibrate, press BOOT after the STARTING
@@ -106,27 +107,33 @@ enabled only while an administrator opens the local maintenance portal.
    scanner uses the two imported status values and displays every `Current`
    row for the mapped name, including certificate types beyond the original
    four. `Superseded` rows are not displayed. Missing or unsupported names
-   cannot be registered and are counted on the home screen. CSVs larger than
+   cannot be linked and are counted on the home screen. CSVs larger than
    1 MiB, more than 1,500 rows, nonnumeric or duplicate row IDs, invalid
    statuses and malformed rows are rejected.
    Upload failure leaves the prior snapshot in place. The device cannot
    determine whether a valid export is complete, current or trustworthy.
-8. Select **REGISTER CARD**, search the name, select and confirm it after
-   verifying identity, then scan the fixed-UID card. Each name and card can
-   have only one link. Use **REMOVE CARD**, search the saved name and confirm
-   before replacing a card; the old card is not required. Name changes require
-   manual removal and re-registration; do not automatically associate similar
-   names. Scanning shows one qualification
-   at a time; use PREV/NEXT to view the rest. The displayed statuses can be
-   stale and are not authorization.
-9. From the portal, download the mappings backup after changes and store it
-   securely. Type `RESTORE` to replace all existing mappings after validation. CSV
-   imports do not replace mappings; a restored mapping whose exact name is
-   absent from the current CSV produces no result. Protect flash and backups
-   as personal data. A factory reset, flash erase, partition change, hardware
-   failure, or incorrect restore can lose data.
+8. In the portal, choose the original Asiaflex `.xlsx` and select **Import
+   Excel**. The browser reads the `Asiaflex` sheet and sends the extracted
+   mappings to the scanner; the workbook itself remains on the computer.
+   Use a current browser with `DecompressionStream` support. The import
+   replaces all spreadsheet mappings after confirmation; it does not change the
+   CSV. Only rows marked `Active` are used. The UID is the final eight HEX
+   digits of a 16-digit value starting with eight zeros; the decimal column
+   is not used. For four-byte cards, the PN532's reported byte order is
+   reversed to match the workbook; verify this with the actual cards. Invalid
+   cards and ambiguous employee names, IDs or shared UIDs
+   are skipped and listed in the portal. Review them with QC.
+9. A card's spreadsheet name must match a `Current` CSV name (ignoring ASCII
+   case and surrounding spaces). Similar names are not guessed; ambiguous
+   variants are rejected. A valid badge without a current matching CSV record
+   shows no qualification. Re-import the workbook when badges or names change.
+   For an unmatched card, the scanner displays the UID it actually read.
+   Previous manually registered mappings are not used; the workbook must be
+   imported after updating firmware. Protect spreadsheets, flash and mapping
+   downloads as personal data. Scanning shows one qualification at a time;
+   use PREV/NEXT to view the rest. Statuses can be stale and are not authorization.
 
-Test imports (including failed and interrupted uploads), backup/restore, power
+Test imports (including failed and interrupted uploads), backups, power
 cycles, duplicate and changed names, 4/7/10-byte cards, absent reader, card
 removal, touch calibration and all displayed statuses on the actual device.
 Validate the sample CSV and the List's status-refresh procedure with QC before
@@ -143,12 +150,12 @@ so the display and card would both respond. To use SD:
 2. In `config.h` set `OFFLINE_SD_IMPORT` to `1` (`OFFLINE_SD_CS_PIN` stays 10).
    The build stops with an error if the SD chip select equals the display or
    touch chip select.
-3. Put the CSV (`.csv`) or a mappings backup (`.json`) in the card root, FAT32
-   formatted. In **ADMIN > SD CARD IMPORT / BACKUP** choose the action, select
-   the file and confirm. Files go through the same validation as Wi-Fi
-   uploads; a failed import keeps the previous data. **SAVE MAPPINGS BACKUP**
-   writes `mappings-backup.json` and replaces any older file of that name.
-   Treat the card as containing personal data and remove it after use.
+3. Put the CSV (`.csv`) in the card root, FAT32 formatted. In **ADMIN > SD
+   CARD IMPORT / BACKUP**, select and confirm the CSV. It goes through the
+   same validation as Wi-Fi uploads; a failed import keeps the previous data.
+   **SAVE MAPPINGS BACKUP** writes a private `mappings-backup.json` for
+   inspection. Badge mappings must be refreshed from the workbook through
+   Wi-Fi; JSON restore is not available. Remove the card after use.
 Not hardware-tested.
 
 ## 4. Microsoft List setup (online mode)

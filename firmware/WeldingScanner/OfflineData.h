@@ -21,18 +21,36 @@ inline bool validUid(const std::string &uid) {
   return true;
 }
 
+inline std::string spreadsheetUid(const std::string &readerUid) {
+  if (readerUid.size() != 8) return readerUid;
+  std::string result;
+  for (size_t i = readerUid.size(); i > 0; i -= 2)
+    result.append(readerUid, i - 2, 2);
+  return result;
+}
+
 struct MappingIndex {
   std::set<std::string> uids;
-  std::set<std::string> names;
 
   bool add(const std::string &uid, const std::string &name) {
-    if (!validUid(uid) || !printableName(name) || uids.count(uid) || names.count(name))
+    if (!validUid(uid) || !printableName(name) || uids.count(uid))
       return false;
     uids.insert(uid);
-    names.insert(name);
     return true;
   }
 };
+
+inline std::string upperAscii(std::string text) {
+  for (char &c : text) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+  return text;
+}
+
+inline std::string nameKey(const std::string &name) {
+  size_t first = name.find_first_not_of(' ');
+  if (first == std::string::npos) return "";
+  size_t last = name.find_last_not_of(' ');
+  return upperAscii(name.substr(first, last - first + 1));
+}
 
 struct SnapshotCheck {
   std::set<std::string> ids;
@@ -50,44 +68,28 @@ inline bool checkRecord(void *context, const OfflineCsv::Record &record) {
   for (char c : record.id) if (c < '0' || c > '9') return false;
   if (record.recordStatus == "Current") {
     ++check.current;
-    if (!printableName(record.welder)) ++check.unnamed;
-  }
-  return true;
-}
-
-inline std::string upperAscii(std::string text) {
-  for (char &c : text) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
-  return text;
-}
-
-struct SearchContext {
-  std::string query;
-  std::set<std::string> names;
-  bool tooMany = false;
-};
-
-inline bool collectNames(void *context, const OfflineCsv::Record &record) {
-  SearchContext &search = *static_cast<SearchContext *>(context);
-  if (record.recordStatus == "Current" && printableName(record.welder) &&
-      upperAscii(record.welder).find(search.query) != std::string::npos) {
-    search.names.insert(record.welder);
-    if (search.names.size() > 512) {
-      search.tooMany = true;
-      return false;
-    }
+    if (!printableName(nameKey(record.welder))) ++check.unnamed;
   }
   return true;
 }
 
 struct LicenseContext {
   std::string name;
+  std::string matchedName;
   std::vector<OfflineCsv::Record> records;
   bool tooMany = false;
+  bool ambiguous = false;
 };
 
 inline bool collectLicenses(void *context, const OfflineCsv::Record &record) {
   LicenseContext &result = *static_cast<LicenseContext *>(context);
-  if (record.recordStatus == "Current" && record.welder == result.name) {
+  if (record.recordStatus == "Current" && !nameKey(result.name).empty() &&
+      nameKey(record.welder) == nameKey(result.name)) {
+    if (!result.matchedName.empty() && result.matchedName != record.welder) {
+      result.ambiguous = true;
+      return false;
+    }
+    result.matchedName = record.welder;
     if (result.records.size() >= 128) {
       result.tooMany = true;
       return false;

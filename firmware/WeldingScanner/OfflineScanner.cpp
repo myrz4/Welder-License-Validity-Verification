@@ -23,6 +23,7 @@
 #include "OfflineCsv.h"
 #include "OfflineData.h"
 #include "OfflineNfc.h"
+#include "BadgeImport.h"
 #include "Logo.h"
 
 #ifndef OFFLINE_ADMIN_PIN
@@ -50,8 +51,8 @@ constexpr size_t MAX_MAPPING_BYTES = 65536;
 constexpr size_t MAX_MAPPINGS = 512;
 constexpr char CSV_PATH[] = "/snapshot.csv";
 constexpr char CSV_TEMP[] = "/snapshot.tmp";
-constexpr char MAP_PATH[] = "/mappings.json";
-constexpr char MAP_TEMP[] = "/mappings.tmp";
+constexpr char MAP_PATH[] = "/badges.json";
+constexpr char MAP_TEMP[] = "/badges.tmp";
 
 #if OFFLINE_SD_IMPORT && defined(TFT_CS)
 // The SD card shares the display's SPI bus; its chip select must be unique.
@@ -76,10 +77,7 @@ unsigned long pinBlockedUntil = 0;
 
 using OfflineData::SnapshotCheck;
 using OfflineData::checkRecord;
-using OfflineData::SearchContext;
 using OfflineData::LicenseContext;
-using OfflineData::upperAscii;
-using OfflineData::collectNames;
 using OfflineData::collectLicenses;
 
 int fileByte(void *context) {
@@ -145,25 +143,6 @@ bool readMappings(const char *path, JsonDocument &document, bool missingIsEmpty)
   return !error && validMappings(document);
 }
 
-bool saveMappings(JsonDocument &document) {
-  if (!validMappings(document)) return false;
-  String bytes;
-  if (!bytes.reserve(measureJson(document) + 1) ||
-      serializeJson(document, bytes) != measureJson(document) ||
-      bytes.length() > MAX_MAPPING_BYTES) return false;
-  File file = LittleFS.open(MAP_TEMP, FILE_WRITE);
-  if (!file) return false;
-  size_t written = file.write(reinterpret_cast<const uint8_t *>(bytes.c_str()), bytes.length());
-  file.close();
-  if (written != bytes.length()) return false;
-  File verify = LittleFS.open(MAP_TEMP, FILE_READ);
-  if (!verify || verify.size() != bytes.length()) return false;
-  for (size_t i = 0; i < bytes.length(); ++i)
-    if (verify.read() != static_cast<unsigned char>(bytes[i])) return false;
-  verify.close();
-  return LittleFS.rename(MAP_TEMP, MAP_PATH);
-}
-
 bool findCard(const String &uid, String &name, bool &found) {
   DynamicJsonDocument document(65536);
   if (!readMappings(MAP_PATH, document, true)) return false;
@@ -176,60 +155,6 @@ bool findCard(const String &uid, String &name, bool &found) {
     }
   }
   return true;
-}
-
-bool findName(const String &name, String &uid, bool &found) {
-  DynamicJsonDocument document(65536);
-  if (!readMappings(MAP_PATH, document, true)) return false;
-  found = false;
-  for (JsonVariant entry : document.as<JsonArray>()) {
-    if (name == entry["name"].as<const char *>()) {
-      uid = entry["uid"].as<const char *>();
-      found = true;
-      break;
-    }
-  }
-  return true;
-}
-
-bool registerCard(const String &uid, const String &name, String &error) {
-  DynamicJsonDocument document(65536);
-  if (!readMappings(MAP_PATH, document, true)) {
-    error = "MAPPING DATA ERROR";
-    return false;
-  }
-  JsonArray entries = document.as<JsonArray>();
-  for (JsonVariant entry : entries) {
-    if (uid == entry["uid"].as<const char *>() || name == entry["name"].as<const char *>()) {
-      error = "CARD OR NAME IN USE";
-      return false;
-    }
-  }
-  if (entries.size() >= MAX_MAPPINGS) {
-    error = "MAPPING STORE FULL";
-    return false;
-  }
-  JsonObject entry = entries.createNestedObject();
-  entry["uid"] = uid;
-  entry["name"] = name;
-  if (!saveMappings(document)) {
-    error = "SAVE FAILED";
-    return false;
-  }
-  return true;
-}
-
-bool removeCard(const String &uid) {
-  DynamicJsonDocument document(65536);
-  if (!readMappings(MAP_PATH, document, false)) return false;
-  JsonArray entries = document.as<JsonArray>();
-  for (size_t i = 0; i < entries.size(); ++i) {
-    if (uid == entries[i]["uid"].as<const char *>()) {
-      entries.remove(i);
-      return saveMappings(document);
-    }
-  }
-  return false;
 }
 
 struct Calibration {
@@ -393,7 +318,7 @@ bool installStaged(bool mappings, size_t bytes, String &error) {
   if (staged) staged.close();
   if (error.isEmpty() && mappings) {
     DynamicJsonDocument document(65536);
-    if (!readMappings(path, document, false)) error = "Invalid mapping backup";
+    if (!readMappings(path, document, false)) error = "Invalid badge mappings";
   } else if (error.isEmpty()) {
     validSnapshot(path, error);
   }
@@ -483,8 +408,8 @@ void finishUpload(bool mappings) {
     return;
   }
   const char *path = mappings ? MAP_TEMP : CSV_TEMP;
-  if (mappings && web.arg("confirm") != "RESTORE")
-    uploadError = "Type RESTORE to replace mappings";
+  if (mappings && web.arg("confirm") != "IMPORT")
+    uploadError = "Confirm replacement of badge mappings";
   if (uploadStarted && uploadEnded && uploadError.isEmpty())
     installStaged(mappings, uploadBytes, uploadError);
   bool success = uploadStarted && uploadEnded && uploadError.isEmpty();
@@ -513,19 +438,29 @@ void configurePortal() {
     page += portalToken;
     page += F("'><input type='file' name='file' accept='.csv' required>"
               "<button>Import CSV</button></form>"
-              "<h2>Card mappings</h2><p>Keep this backup private and secure.</p>"
-              "<a href='/backup'>Download mappings</a>"
-              "<h3>Restore mappings (replaces existing mappings)</h3>"
-              "<form method='post' enctype='multipart/form-data' action='/restore?token=");
+              "<h2>Import Asiaflex badge workbook</h2>"
+              "<p>Use the original .xlsx file. This replaces all badge mappings. "
+              "Only active, unambiguous records with a valid HEX badge are imported. "
+              "Your browser processes the workbook; the scanner stores the resulting mappings.</p>"
+              "<form id='badge-form' action='/badges?token=");
     page += portalToken;
-    page += F("'><input name='confirm' placeholder='Type RESTORE' pattern='RESTORE' required>"
-              "<input type='file' name='file' accept='.json' required>"
-              "<button>Restore mappings</button></form>");
+    page += F("'><input type='file' name='file' accept='.xlsx' required>"
+              "<button>Import Excel</button></form><pre id='badge-result'></pre>"
+              "<p>Keep mapping downloads private.</p><a href='/backup'>Download badge mappings</a>"
+              "<script src='/badge-import.js' defer></script>");
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html", page);
   });
   web.on("/csv", HTTP_POST, []() { finishUpload(false); }, []() { uploadChunk(false); });
-  web.on("/restore", HTTP_POST, []() { finishUpload(true); }, []() { uploadChunk(true); });
+  web.on("/badges", HTTP_POST, []() { finishUpload(true); }, []() { uploadChunk(true); });
+  web.on("/badge-import.js", HTTP_GET, []() {
+    if (!authorized()) {
+      web.requestAuthentication();
+      return;
+    }
+    web.sendHeader("Cache-Control", "no-store");
+    web.send_P(200, "application/javascript", BADGE_IMPORT_JS);
+  });
   web.on("/backup", HTTP_GET, []() {
     if (!authorized()) {
       web.requestAuthentication();
@@ -579,22 +514,15 @@ void stopPortal() {
   portalActive = false;
 }
 
-enum class ScreenMode {
-  Home, Pin, Admin, Search, Names, ConfirmRegister, RegisterCard,
-  ConfirmRemove, Licenses, Portal, Notice, SdMenu, SdFiles, ConfirmSd
-};
+enum class ScreenMode { Home, Pin, Admin, Licenses, Portal, Notice, SdMenu, SdFiles, ConfirmSd };
 ScreenMode mode = ScreenMode::Home;
 ScreenMode noticeReturn = ScreenMode::Home;
 String noticeHeading, noticeDetail;
-String pinEntry, searchText, selectedName, selectedUid;
-bool searchRemoving = false;
-bool sdMappings = false;
+String pinEntry, selectedName;
 std::vector<String> sdFiles;
 size_t sdPage = 0;
 String sdSelected;
-std::vector<std::string> matchingNames;
 std::vector<OfflineCsv::Record> licenses;
-size_t namesPage = 0;
 size_t licensePage = 0;
 bool snapshotReady = false;
 size_t snapshotUnusable = 0;
@@ -655,57 +583,10 @@ void drawScreen() {
     }
     case ScreenMode::Admin:
       title("ADMIN MENU");
-      button(8, 34, 300, 28, "REGISTER CARD");
-      button(8, 65, 300, 28, "REMOVE CARD");
-      button(8, 96, 300, 28, "WIFI IMPORT / BACKUP");
-      button(8, 127, 300, 28, "SD CARD IMPORT / BACKUP");
-      button(8, 158, 300, 28, "CALIBRATE TOUCH");
-      button(8, 189, 300, 28, "EXIT");
-      break;
-    case ScreenMode::Search: {
-      title(searchRemoving ? "SEARCH SAVED LINKS" : "SEARCH WELDER");
-      display.drawString(searchText, 8, 30, 2);
-      const char keys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ -<";
-      for (int i = 0; i < 29; ++i)
-        button((i % 10) * 32, 58 + (i / 10) * 37, 31, 35, String(keys[i]));
-      button(8, 180, 145, 44, "CANCEL");
-      button(164, 180, 145, 44, "SEARCH");
-      break;
-    }
-    case ScreenMode::Names:
-      title("SELECT WELDER");
-      for (size_t i = 0; i < 4; ++i) {
-        size_t index = namesPage * 4 + i;
-        if (index >= matchingNames.size()) break;
-        String label = displayText(matchingNames[index]);
-        if (label.length() > 34) label = label.substring(0, 31) + "...";
-        listRow(38 + i * 32, label);
-      }
-      button(8, 180, 94, 44, "PREV");
-      button(112, 180, 94, 44, "BACK");
-      button(216, 180, 94, 44, "NEXT");
-      break;
-    case ScreenMode::ConfirmRegister:
-      title("CONFIRM WELDER");
-      wrappedName(selectedName, 45);
-      display.setTextColor(TFT_YELLOW, TFT_BLACK);
-      display.drawString("NAMES MAY NOT BE UNIQUE", 8, 90, 2);
-      display.drawString("VERIFY ID WITH QC", 8, 117, 2);
-      button(8, 180, 145, 44, "CANCEL");
-      button(164, 180, 145, 44, "SCAN CARD");
-      break;
-    case ScreenMode::RegisterCard:
-      title("SCAN CARD TO REGISTER");
-      wrappedName(selectedName, 55);
-      display.drawString(readerReady ? "Verify identity first" : "READER ERROR - RETRYING", 8, 100, 2);
-      button(8, 180, 300, 44, "CANCEL");
-      break;
-    case ScreenMode::ConfirmRemove:
-      title("REMOVE CARD LINK?");
-      wrappedName(selectedName, 45);
-      display.drawString(selectedUid, 8, 90, 2);
-      button(8, 180, 145, 44, "CANCEL");
-      button(164, 180, 145, 44, "REMOVE");
+      button(8, 38, 300, 34, "WIFI IMPORT / BACKUP");
+      button(8, 76, 300, 34, "SD CARD IMPORT / BACKUP");
+      button(8, 114, 300, 34, "CALIBRATE TOUCH");
+      button(8, 152, 300, 34, "EXIT");
       break;
     case ScreenMode::Licenses: {
       title("CSV SNAPSHOT - NOT LIVE");
@@ -749,14 +630,13 @@ void drawScreen() {
     case ScreenMode::SdMenu:
       title("SD CARD");
       button(8, 38, 300, 34, "IMPORT CSV");
-      button(8, 76, 300, 34, "RESTORE MAPPINGS");
-      button(8, 114, 300, 34, "SAVE MAPPINGS BACKUP");
-      button(8, 152, 300, 34, "BACK");
+      button(8, 76, 300, 34, "SAVE MAPPINGS BACKUP");
+      button(8, 114, 300, 34, "BACK");
       display.setTextColor(TFT_YELLOW, TFT_BLACK);
       display.drawString("FILES MUST BE IN THE CARD ROOT", 8, 195, 1);
       break;
     case ScreenMode::SdFiles:
-      title(sdMappings ? "SELECT MAPPINGS FILE" : "SELECT CSV FILE");
+      title("SELECT CSV FILE");
       for (size_t i = 0; i < 4; ++i) {
         size_t index = sdPage * 4 + i;
         if (index >= sdFiles.size()) break;
@@ -769,10 +649,10 @@ void drawScreen() {
       button(216, 180, 94, 44, "NEXT");
       break;
     case ScreenMode::ConfirmSd:
-      title(sdMappings ? "REPLACE ALL MAPPINGS?" : "REPLACE CSV SNAPSHOT?");
+      title("REPLACE CSV SNAPSHOT?");
       wrappedName(sdSelected, 45);
       display.setTextColor(TFT_YELLOW, TFT_BLACK);
-      display.drawString(sdMappings ? "EXISTING CARD LINKS ARE LOST" : "OLD SNAPSHOT IS REPLACED", 8, 90, 2);
+      display.drawString("OLD SNAPSHOT IS REPLACED", 8, 90, 2);
       display.drawString("INVALID FILES ARE REJECTED", 8, 117, 2);
       button(8, 180, 145, 44, "CANCEL");
       button(164, 180, 145, 44, "IMPORT");
@@ -786,40 +666,6 @@ void drawScreen() {
 
 bool inButton(int x, int y, int bx, int by, int w, int h) {
   return x >= bx && x < bx + w && y >= by && y < by + h;
-}
-
-void doSearch() {
-  SearchContext result;
-  result.query = upperAscii(searchText.c_str());
-  if (result.query.empty()) {
-    notice("ENTER A NAME", "SEARCH NEEDS TEXT", ScreenMode::Search);
-    return;
-  }
-  if (searchRemoving) {
-    DynamicJsonDocument document(65536);
-    if (!readMappings(MAP_PATH, document, true)) {
-      notice("MAPPING ERROR", "CONTACT ADMIN", ScreenMode::Admin);
-      return;
-    }
-    for (JsonVariant entry : document.as<JsonArray>()) {
-      std::string name = entry["name"].as<const char *>();
-      if (upperAscii(name).find(result.query) != std::string::npos) result.names.insert(name);
-    }
-  } else if (!snapshotReady) {
-    notice("NO CSV DATA", "IMPORT CSV FIRST", ScreenMode::Admin);
-    return;
-  } else if (!readSnapshot(collectNames, &result)) {
-    notice(result.tooMany ? "TOO MANY MATCHES" : "CSV READ ERROR",
-           result.tooMany ? "ENTER MORE LETTERS" : "IMPORT AGAIN", ScreenMode::Search);
-    return;
-  }
-  if (result.names.empty()) {
-    notice("NO MATCHES", "TRY ANOTHER SEARCH", ScreenMode::Search);
-  } else {
-    matchingNames.assign(result.names.begin(), result.names.end());
-    namesPage = 0;
-    mode = ScreenMode::Names;
-  }
 }
 
 void refreshSnapshot() {
@@ -850,7 +696,7 @@ bool endsWithIgnoreCase(String name, const char *suffix) {
   return name.endsWith(suffix);
 }
 
-bool listSdFiles(bool mappings) {
+bool listSdFiles() {
   sdFiles.clear();
   if (!mountSd()) return false;
   File root = SD.open("/");
@@ -864,7 +710,7 @@ bool listSdFiles(bool mappings) {
     bool directory = entry.isDirectory();
     entry.close();
     if (!directory && !name.startsWith(".") &&
-        endsWithIgnoreCase(name, mappings ? ".json" : ".csv"))
+        endsWithIgnoreCase(name, ".csv"))
       sdFiles.push_back(name);
   }
   root.close();
@@ -874,20 +720,18 @@ bool listSdFiles(bool mappings) {
   return true;
 }
 
-bool copySdToStage(const String &name, bool mappings, size_t &bytes, String &error) {
-  const char *stage = mappings ? MAP_TEMP : CSV_TEMP;
-  const size_t limit = mappings ? MAX_MAPPING_BYTES : MAX_CSV_BYTES;
+bool copySdToStage(const String &name, size_t &bytes, String &error) {
   if (!mountSd()) {
     error = "SD card not available";
     return false;
   }
   File source = SD.open("/" + name, FILE_READ);
-  if (!source || source.isDirectory() || source.size() == 0 || source.size() > limit) {
+  if (!source || source.isDirectory() || source.size() == 0 || source.size() > MAX_CSV_BYTES) {
     if (source) source.close();
     error = "File missing, empty or too large";
     return false;
   }
-  File target = LittleFS.open(stage, FILE_WRITE);
+  File target = LittleFS.open(CSV_TEMP, FILE_WRITE);
   if (!target) {
     source.close();
     error = "Cannot create temporary file";
@@ -919,14 +763,12 @@ bool copySdToStage(const String &name, bool mappings, size_t &bytes, String &err
 void importFromSd() {
   String error;
   size_t bytes = 0;
-  const char *stage = sdMappings ? MAP_TEMP : CSV_TEMP;
-  bool ok = copySdToStage(sdSelected, sdMappings, bytes, error) &&
-            installStaged(sdMappings, bytes, error);
+  bool ok = copySdToStage(sdSelected, bytes, error) && installStaged(false, bytes, error);
   unmountSd();
-  if (!ok && LittleFS.exists(stage) && !LittleFS.remove(stage))
+  if (!ok && LittleFS.exists(CSV_TEMP) && !LittleFS.remove(CSV_TEMP))
     Serial.println("Could not remove failed SD import.");
-  if (ok && !sdMappings) refreshSnapshot();
-  if (ok) notice(sdMappings ? "MAPPINGS RESTORED" : "CSV IMPORTED", "REMOVE SD IF DONE", ScreenMode::Admin);
+  if (ok) refreshSnapshot();
+  if (ok) notice("CSV IMPORTED", "REMOVE SD IF DONE", ScreenMode::Admin);
   else notice("IMPORT FAILED", error, ScreenMode::Admin);
 }
 
@@ -976,7 +818,8 @@ void showLicenses(const String &name) {
   LicenseContext result;
   result.name = name.c_str();
   if (!readSnapshot(collectLicenses, &result)) {
-    notice("CSV READ ERROR", result.tooMany ? "TOO MANY LICENSES" : "IMPORT AGAIN",
+    notice(result.ambiguous ? "AMBIGUOUS CSV NAME" : "CSV READ ERROR",
+           result.ambiguous ? "VERIFY WITH QC" : result.tooMany ? "TOO MANY LICENSES" : "IMPORT AGAIN",
            ScreenMode::Home);
   } else if (result.records.empty()) {
     notice("NO CURRENT RECORD", "CONTACT QC", ScreenMode::Home);
@@ -1031,42 +874,32 @@ void handleTouch(int x, int y) {
       }
       break;
     case ScreenMode::Admin:
-      if (inButton(x, y, 8, 34, 300, 28)) {
-        searchRemoving = false;
-        searchText = "";
-        mode = ScreenMode::Search;
-      } else if (inButton(x, y, 8, 65, 300, 28)) {
-        searchRemoving = true;
-        searchText = "";
-        mode = ScreenMode::Search;
-      } else if (inButton(x, y, 8, 96, 300, 28)) {
+      if (inButton(x, y, 8, 38, 300, 34)) {
         if (!startPortal()) notice("WIFI ERROR", "CANNOT START AP", ScreenMode::Admin);
         else mode = ScreenMode::Portal;
-      } else if (inButton(x, y, 8, 127, 300, 28)) {
+      } else if (inButton(x, y, 8, 76, 300, 34)) {
         if (!OFFLINE_SD_IMPORT) notice("SD IMPORT OFF", "ENABLE IN CONFIG.H", ScreenMode::Admin);
         else mode = ScreenMode::SdMenu;
-      } else if (inButton(x, y, 8, 158, 300, 28)) {
+      } else if (inButton(x, y, 8, 114, 300, 34)) {
         if (!calibrateTouch()) notice("CALIBRATION FAILED", "RESTART TO RETRY", ScreenMode::Admin);
         else notice("CALIBRATION SAVED", "TOUCH SCREEN READY", ScreenMode::Admin);
-      } else if (inButton(x, y, 8, 189, 300, 28)) {
+      } else if (inButton(x, y, 8, 152, 300, 34)) {
         mode = ScreenMode::Home;
       }
       break;
     case ScreenMode::SdMenu:
-      if (inButton(x, y, 8, 38, 300, 34) || inButton(x, y, 8, 76, 300, 34)) {
-        sdMappings = y >= 76;
-        if (!listSdFiles(sdMappings)) {
+      if (inButton(x, y, 8, 38, 300, 34)) {
+        if (!listSdFiles()) {
           notice("SD CARD ERROR", "CHECK CARD AND WIRING", ScreenMode::SdMenu);
         } else if (sdFiles.empty()) {
-          notice("NO FILES FOUND", sdMappings ? "NEED A .JSON FILE" : "NEED A .CSV FILE",
-                 ScreenMode::SdMenu);
+          notice("NO FILES FOUND", "NEED A .CSV FILE", ScreenMode::SdMenu);
         } else {
           sdPage = 0;
           mode = ScreenMode::SdFiles;
         }
-      } else if (inButton(x, y, 8, 114, 300, 34)) {
+      } else if (inButton(x, y, 8, 76, 300, 34)) {
         saveMappingsToSd();
-      } else if (inButton(x, y, 8, 152, 300, 34)) {
+      } else if (inButton(x, y, 8, 114, 300, 34)) {
         mode = ScreenMode::Admin;
       }
       break;
@@ -1087,57 +920,6 @@ void handleTouch(int x, int y) {
     case ScreenMode::ConfirmSd:
       if (inButton(x, y, 8, 180, 145, 44)) mode = ScreenMode::SdFiles;
       else if (inButton(x, y, 164, 180, 145, 44)) importFromSd();
-      break;
-    case ScreenMode::Search:
-      if (inButton(x, y, 8, 180, 145, 44)) mode = ScreenMode::Admin;
-      else if (inButton(x, y, 164, 180, 145, 44)) doSearch();
-      else if (x >= 0 && x < 320 && y >= 58 && y < 169 && (y - 58) % 37 < 35) {
-        int index = ((y - 58) / 37) * 10 + x / 32;
-        const char keys[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ -<";
-        if (index < 29) {
-          if (keys[index] == '<') {
-            if (!searchText.isEmpty()) searchText.remove(searchText.length() - 1);
-          } else if (searchText.length() < 24) searchText += keys[index];
-        }
-      }
-      break;
-    case ScreenMode::Names:
-      if (inButton(x, y, 8, 180, 94, 44)) {
-        if (namesPage > 0) --namesPage;
-      } else if (inButton(x, y, 112, 180, 94, 44)) mode = ScreenMode::Search;
-      else if (inButton(x, y, 216, 180, 94, 44)) {
-        if ((namesPage + 1) * 4 < matchingNames.size()) ++namesPage;
-      } else if (x >= 8 && x < 308 && y >= 38 && y < 166 && (y - 38) % 32 < 30) {
-        size_t index = namesPage * 4 + (y - 38) / 32;
-        if (index < matchingNames.size()) {
-          selectedName = matchingNames[index].c_str();
-          if (searchRemoving) {
-            bool found = false;
-            if (!findName(selectedName, selectedUid, found))
-              notice("MAPPING ERROR", "CONTACT ADMIN", ScreenMode::Admin);
-            else if (!found)
-              notice("LINK NOT FOUND", "SEARCH AGAIN", ScreenMode::Search);
-            else mode = ScreenMode::ConfirmRemove;
-          } else {
-            mode = ScreenMode::ConfirmRegister;
-          }
-        }
-      }
-      break;
-    case ScreenMode::ConfirmRegister:
-      if (inButton(x, y, 8, 180, 145, 44)) mode = ScreenMode::Names;
-      else if (inButton(x, y, 164, 180, 145, 44)) mode = ScreenMode::RegisterCard;
-      break;
-    case ScreenMode::RegisterCard:
-      if (inButton(x, y, 8, 180, 300, 44)) mode = ScreenMode::Admin;
-      break;
-    case ScreenMode::ConfirmRemove:
-      if (inButton(x, y, 8, 180, 145, 44)) mode = ScreenMode::Admin;
-      else if (inButton(x, y, 164, 180, 145, 44)) {
-        bool ok = removeCard(selectedUid);
-        notice(ok ? "CARD LINK REMOVED" : "REMOVE FAILED",
-               ok ? "BACK UP MAPPINGS" : "CHECK STORAGE", ScreenMode::Admin);
-      }
       break;
     case ScreenMode::Licenses:
       if (inButton(x, y, 8, 185, 94, 42)) {
@@ -1214,21 +996,17 @@ CardPoll pollCard(String &uid) {
 
 void handleCard(const String &uid) {
   tone(BUZZER_PIN, 2000, 100);
-  if (mode == ScreenMode::RegisterCard) {
-    String error;
-    if (registerCard(uid, selectedName, error))
-      notice("CARD REGISTERED", "BACK UP MAPPINGS", ScreenMode::Admin);
-    else notice("REGISTRATION FAILED", error, ScreenMode::Admin);
+  String name;
+  bool found = false;
+  std::string badgeUid = OfflineData::spreadsheetUid(uid.c_str());
+  if (!LittleFS.exists(MAP_PATH)) {
+    notice("NO BADGE DATA", "IMPORT EXCEL FIRST", ScreenMode::Home);
+  } else if (!findCard(badgeUid.c_str(), name, found)) {
+    notice("MAPPING ERROR", "IMPORT EXCEL AGAIN", ScreenMode::Home);
+  } else if (!found) {
+    notice("CARD NOT IN BADGES", "UID: " + uid, ScreenMode::Home);
   } else {
-    String name;
-    bool found = false;
-    if (!findCard(uid, name, found)) {
-      notice("MAPPING ERROR", "CONTACT ADMIN", ScreenMode::Home);
-    } else if (!found) {
-      notice("CARD NOT REGISTERED", "CONTACT ADMIN", ScreenMode::Home);
-    } else {
-      showLicenses(name);
-    }
+    showLicenses(name);
   }
 }
 
@@ -1323,9 +1101,9 @@ void loop() {
   if (!readerReady && static_cast<long>(millis() - readerRetry) >= 0) {
     readerReady = startReader();
     readerRetry = millis() + 10000;
-    if (mode == ScreenMode::Home || mode == ScreenMode::RegisterCard) drawScreen();
+    if (mode == ScreenMode::Home) drawScreen();
   }
-  if (readerReady && (mode == ScreenMode::Home || mode == ScreenMode::RegisterCard)) {
+  if (readerReady && mode == ScreenMode::Home) {
     String uid;
     CardPoll result = pollCard(uid);
     if (result == CardPoll::Error) {
