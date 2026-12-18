@@ -53,6 +53,8 @@ constexpr char CSV_PATH[] = "/snapshot.csv";
 constexpr char CSV_TEMP[] = "/snapshot.tmp";
 constexpr char MAP_PATH[] = "/badges.json";
 constexpr char MAP_TEMP[] = "/badges.tmp";
+constexpr char MANUAL_PATH[] = "/manual.json";
+constexpr char MANUAL_TEMP[] = "/manual.tmp";
 
 #if OFFLINE_SD_IMPORT && defined(TFT_CS)
 // The SD card shares the display's SPI bus; its chip select must be unique.
@@ -143,15 +145,32 @@ bool readMappings(const char *path, JsonDocument &document, bool missingIsEmpty)
   return !error && validMappings(document);
 }
 
-bool findCard(const String &uid, String &name, bool &found) {
-  DynamicJsonDocument document(65536);
-  if (!readMappings(MAP_PATH, document, true)) return false;
-  found = false;
+bool readManualMappings(const char *path, JsonDocument &document, bool missingIsEmpty) {
+  if (!readMappings(path, document, missingIsEmpty)) return false;
+  std::set<std::string> names;
   for (JsonVariant entry : document.as<JsonArray>()) {
-    if (uid == entry["uid"].as<const char *>()) {
-      name = entry["name"].as<const char *>();
-      found = true;
-      break;
+    std::string name = OfflineData::nameKey(entry["name"].as<const char *>());
+    if (!names.insert(name).second) return false;
+  }
+  return true;
+}
+
+bool findCard(const String &uid, String &name, bool &found) {
+  found = false;
+  for (int source = 0; source < 2; ++source) {
+    DynamicJsonDocument document(65536);
+    bool ok = source == 0 ? readMappings(MAP_PATH, document, true)
+                          : readManualMappings(MANUAL_PATH, document, true);
+    if (!ok) return false;
+    for (JsonVariant entry : document.as<JsonArray>()) {
+      if (uid == entry["uid"].as<const char *>()) {
+        const char *entryName = entry["name"].as<const char *>();
+        if (found && OfflineData::nameKey(name.c_str()) != OfflineData::nameKey(entryName))
+          return false;
+        name = entryName;
+        found = true;
+        break;
+      }
     }
   }
   return true;
@@ -310,15 +329,52 @@ bool readSnapshot(OfflineCsv::RecordConsumer consume, void *context) {
   return ok;
 }
 
-bool installStaged(bool mappings, size_t bytes, String &error) {
-  const char *path = mappings ? MAP_TEMP : CSV_TEMP;
-  const char *destination = mappings ? MAP_PATH : CSV_PATH;
+enum class UploadKind { Csv, Badges, Manual };
+
+const char *stagePath(UploadKind kind) {
+  return kind == UploadKind::Csv ? CSV_TEMP : kind == UploadKind::Badges ? MAP_TEMP : MANUAL_TEMP;
+}
+
+bool compatibleMappings(JsonDocument &candidate, const char *otherPath, bool otherManual,
+                        String &error) {
+  DynamicJsonDocument other(65536);
+  bool ok = otherManual ? readManualMappings(otherPath, other, true)
+                        : readMappings(otherPath, other, true);
+  if (!ok) {
+    error = "Cannot read existing card mappings";
+    return false;
+  }
+  for (JsonVariant first : candidate.as<JsonArray>()) {
+    for (JsonVariant second : other.as<JsonArray>()) {
+      if (OfflineData::linksConflict(first["uid"].as<const char *>(),
+                                     first["name"].as<const char *>(),
+                                     second["uid"].as<const char *>(),
+                                     second["name"].as<const char *>())) {
+        JsonVariant manual = otherManual ? second : first;
+        error = String("Conflicting manual link: ") + manual["name"].as<const char *>() +
+                ". Review or remove it before importing.";
+        return false;
+      }
+    }
+    yield();
+  }
+  return true;
+}
+
+bool installStaged(UploadKind kind, size_t bytes, String &error) {
+  const char *path = stagePath(kind);
+  const char *destination = kind == UploadKind::Csv ? CSV_PATH
+                            : kind == UploadKind::Badges ? MAP_PATH : MANUAL_PATH;
   File staged = LittleFS.open(path, FILE_READ);
   if (!staged || staged.size() != bytes) error = "Stored file is incomplete";
   if (staged) staged.close();
-  if (error.isEmpty() && mappings) {
+  if (error.isEmpty() && kind != UploadKind::Csv) {
     DynamicJsonDocument document(65536);
-    if (!readMappings(path, document, false)) error = "Invalid badge mappings";
+    bool ok = kind == UploadKind::Manual ? readManualMappings(path, document, false)
+                                        : readMappings(path, document, false);
+    if (!ok) error = "Invalid card mappings";
+    else compatibleMappings(document, kind == UploadKind::Manual ? MAP_PATH : MANUAL_PATH,
+                            kind == UploadKind::Badges, error);
   } else if (error.isEmpty()) {
     validSnapshot(path, error);
   }
@@ -354,10 +410,10 @@ bool validRequest() {
   return authorized() && web.arg("token") == portalToken && !portalToken.isEmpty();
 }
 
-void uploadChunk(bool mappings) {
+void uploadChunk(UploadKind kind) {
   HTTPUpload &upload = web.upload();
-  const char *path = mappings ? MAP_TEMP : CSV_TEMP;
-  const size_t limit = mappings ? MAX_MAPPING_BYTES : MAX_CSV_BYTES;
+  const char *path = stagePath(kind);
+  const size_t limit = kind == UploadKind::Csv ? MAX_CSV_BYTES : MAX_MAPPING_BYTES;
   if (upload.status == UPLOAD_FILE_START) {
     if (uploadStarted) {
       uploadError = "Only one file may be uploaded";
@@ -398,7 +454,7 @@ void uploadChunk(bool mappings) {
   }
 }
 
-void finishUpload(bool mappings) {
+void finishUpload(UploadKind kind) {
   if (!authorized()) {
     web.requestAuthentication();
     return;
@@ -407,11 +463,13 @@ void finishUpload(bool mappings) {
     web.send(403, "text/plain", "Invalid request token.");
     return;
   }
-  const char *path = mappings ? MAP_TEMP : CSV_TEMP;
-  if (mappings && web.arg("confirm") != "IMPORT")
+  const char *path = stagePath(kind);
+  if (kind == UploadKind::Badges && web.arg("confirm") != "IMPORT")
     uploadError = "Confirm replacement of badge mappings";
+  if (kind == UploadKind::Manual && web.arg("confirm") != "RESTORE")
+    uploadError = "Type RESTORE to replace manual mappings";
   if (uploadStarted && uploadEnded && uploadError.isEmpty())
-    installStaged(mappings, uploadBytes, uploadError);
+    installStaged(kind, uploadBytes, uploadError);
   bool success = uploadStarted && uploadEnded && uploadError.isEmpty();
   uploadStarted = false;
   uploadEnded = false;
@@ -439,7 +497,8 @@ void configurePortal() {
     page += F("'><input type='file' name='file' accept='.csv' required>"
               "<button>Import CSV</button></form>"
               "<h2>Import Asiaflex badge workbook</h2>"
-              "<p>Use the original .xlsx file. This replaces all badge mappings. "
+              "<p>Use the original .xlsx file. This replaces spreadsheet mappings, "
+              "but preserves manual mappings and rejects conflicts. "
               "Only active, unambiguous records with a valid HEX badge are imported. "
               "Your browser processes the workbook; the scanner stores the resulting mappings.</p>"
               "<form id='badge-form' action='/badges?token=");
@@ -447,12 +506,22 @@ void configurePortal() {
     page += F("'><input type='file' name='file' accept='.xlsx' required>"
               "<button>Import Excel</button></form><pre id='badge-result'></pre>"
               "<p>Keep mapping downloads private.</p><a href='/backup'>Download badge mappings</a>"
+              "<h2>Manual mapping backup</h2><a href='/manual-backup'>Download manual mappings</a>"
+              "<form method='post' enctype='multipart/form-data' action='/manual-restore?token=");
+    page += portalToken;
+    page += F("'><input name='confirm' placeholder='Type RESTORE' pattern='RESTORE' required>"
+              "<input type='file' name='file' accept='.json' required>"
+              "<button>Restore manual mappings</button></form>"
               "<script src='/badge-import.js' defer></script>");
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html", page);
   });
-  web.on("/csv", HTTP_POST, []() { finishUpload(false); }, []() { uploadChunk(false); });
-  web.on("/badges", HTTP_POST, []() { finishUpload(true); }, []() { uploadChunk(true); });
+  web.on("/csv", HTTP_POST, []() { finishUpload(UploadKind::Csv); },
+         []() { uploadChunk(UploadKind::Csv); });
+  web.on("/badges", HTTP_POST, []() { finishUpload(UploadKind::Badges); },
+         []() { uploadChunk(UploadKind::Badges); });
+  web.on("/manual-restore", HTTP_POST, []() { finishUpload(UploadKind::Manual); },
+         []() { uploadChunk(UploadKind::Manual); });
   web.on("/badge-import.js", HTTP_GET, []() {
     if (!authorized()) {
       web.requestAuthentication();
@@ -480,6 +549,30 @@ void configurePortal() {
     File file = LittleFS.open(MAP_PATH, FILE_READ);
     if (!file) {
       web.send(500, "text/plain", "Cannot read mappings.");
+      return;
+    }
+    web.streamFile(file, "application/json");
+    file.close();
+  });
+  web.on("/manual-backup", HTTP_GET, []() {
+    if (!authorized()) {
+      web.requestAuthentication();
+      return;
+    }
+    DynamicJsonDocument document(65536);
+    if (!readManualMappings(MANUAL_PATH, document, true)) {
+      web.send(500, "text/plain", "Manual mapping storage error.");
+      return;
+    }
+    web.sendHeader("Cache-Control", "no-store");
+    web.sendHeader("Content-Disposition", "attachment; filename=manual-mappings.json");
+    if (!LittleFS.exists(MANUAL_PATH)) {
+      web.send(200, "application/json", "[]");
+      return;
+    }
+    File file = LittleFS.open(MANUAL_PATH, FILE_READ);
+    if (!file) {
+      web.send(500, "text/plain", "Cannot read manual mappings.");
       return;
     }
     web.streamFile(file, "application/json");
@@ -514,11 +607,18 @@ void stopPortal() {
   portalActive = false;
 }
 
-enum class ScreenMode { Home, Pin, Admin, Licenses, Portal, Notice, SdMenu, SdFiles, ConfirmSd };
+enum class ScreenMode {
+  Home, Pin, Admin, ManualNames, ConfirmManual, ScanManual, ConfirmManualRemove,
+  Licenses, Portal, Notice, SdMenu, SdFiles, ConfirmSd
+};
 ScreenMode mode = ScreenMode::Home;
 ScreenMode noticeReturn = ScreenMode::Home;
 String noticeHeading, noticeDetail;
 String pinEntry, selectedName;
+bool removingManual = false;
+std::vector<std::string> manualNames;
+size_t manualPage = 0;
+size_t ambiguousNames = 0;
 std::vector<String> sdFiles;
 size_t sdPage = 0;
 String sdSelected;
@@ -583,10 +683,51 @@ void drawScreen() {
     }
     case ScreenMode::Admin:
       title("ADMIN MENU");
-      button(8, 38, 300, 34, "WIFI IMPORT / BACKUP");
-      button(8, 76, 300, 34, "SD CARD IMPORT / BACKUP");
-      button(8, 114, 300, 34, "CALIBRATE TOUCH");
-      button(8, 152, 300, 34, "EXIT");
+      button(8, 34, 300, 28, "REGISTER CARD");
+      button(8, 65, 300, 28, "REMOVE MANUAL CARD");
+      button(8, 96, 300, 28, "WIFI IMPORT / BACKUP");
+      button(8, 127, 300, 28, "SD CARD IMPORT / BACKUP");
+      button(8, 158, 300, 28, "CALIBRATE TOUCH");
+      button(8, 189, 300, 28, "EXIT");
+      break;
+    case ScreenMode::ManualNames:
+      title(removingManual ? "MANUAL CARD LINKS" : "UNREGISTERED WELDERS");
+      for (size_t i = 0; i < 4; ++i) {
+        size_t index = manualPage * 4 + i;
+        if (index >= manualNames.size()) break;
+        String label = displayText(manualNames[index]);
+        if (label.length() > 34) label = label.substring(0, 31) + "...";
+        listRow(38 + i * 32, label);
+      }
+      if (!removingManual && ambiguousNames) {
+        display.setTextColor(TFT_YELLOW, TFT_BLACK);
+        display.drawString(String(ambiguousNames) + " AMBIGUOUS - CHECK QC", 8, 168, 1);
+      }
+      button(8, 180, 94, 44, "PREV");
+      button(112, 180, 94, 44, "BACK");
+      button(216, 180, 94, 44, "NEXT");
+      break;
+    case ScreenMode::ConfirmManual:
+      title("CONFIRM WELDER");
+      wrappedName(selectedName, 45);
+      display.setTextColor(TFT_YELLOW, TFT_BLACK);
+      display.drawString("VERIFY IDENTITY WITH QC", 8, 100, 2);
+      button(8, 180, 145, 44, "CANCEL");
+      button(164, 180, 145, 44, "SCAN CARD");
+      break;
+    case ScreenMode::ScanManual:
+      title("SCAN CARD TO REGISTER");
+      wrappedName(selectedName, 45);
+      display.drawString(readerReady ? "TAP THE WELDER'S CARD" : "READER ERROR - RETRYING", 8, 100, 2);
+      button(8, 180, 300, 44, "CANCEL");
+      break;
+    case ScreenMode::ConfirmManualRemove:
+      title("REMOVE MANUAL LINK?");
+      wrappedName(selectedName, 45);
+      display.setTextColor(TFT_YELLOW, TFT_BLACK);
+      display.drawString("EXCEL LINKS STAY", 8, 100, 2);
+      button(8, 180, 145, 44, "CANCEL");
+      button(164, 180, 145, 44, "REMOVE");
       break;
     case ScreenMode::Licenses: {
       title("CSV SNAPSHOT - NOT LIVE");
@@ -606,13 +747,17 @@ void drawScreen() {
       display.setTextColor(TFT_WHITE, TFT_BLACK);
       display.drawString(type, 48, 64, 2);
       display.drawString(license, 48, 82, 2);
-      statusBox(8, 106, 150, "CERTIFICATE", displayText(record.certificateStatus));
-      statusBox(162, 106, 150, "CONTINUITY", displayText(record.continuityStatus));
+      statusBox(8, 101, 150, "CERTIFICATE", displayText(record.certificateStatus));
+      statusBox(162, 101, 150, "CONTINUITY", displayText(record.continuityStatus));
+      std::string expiry = OfflineData::expiryDate(record.expiryDate);
+      display.setTextColor(TFT_WHITE, TFT_BLACK);
+      display.drawString(String("EXPIRES: ") + (expiry.empty() ? "UNAVAILABLE" : expiry.c_str()),
+                         8, 155, 2);
       display.setTextColor(TFT_YELLOW, TFT_BLACK);
-      display.drawString("MAY BE OUTDATED - VERIFY WITH QC", 8, 166, 1);
+      display.drawString("MAY BE OUTDATED - VERIFY WITH QC", 8, 174, 1);
       display.setTextDatum(TR_DATUM);
       display.setTextColor(TFT_WHITE, TFT_BLACK);
-      display.drawString(String(licensePage + 1) + "/" + String(licenses.size()), 312, 166, 1);
+      display.drawString(String(licensePage + 1) + "/" + String(licenses.size()), 312, 174, 1);
       display.setTextDatum(TL_DATUM);
       button(8, 185, 94, 42, "PREV");
       button(112, 185, 94, 42, "DONE");
@@ -763,7 +908,8 @@ bool copySdToStage(const String &name, size_t &bytes, String &error) {
 void importFromSd() {
   String error;
   size_t bytes = 0;
-  bool ok = copySdToStage(sdSelected, bytes, error) && installStaged(false, bytes, error);
+  bool ok = copySdToStage(sdSelected, bytes, error) &&
+            installStaged(UploadKind::Csv, bytes, error);
   unmountSd();
   if (!ok && LittleFS.exists(CSV_TEMP) && !LittleFS.remove(CSV_TEMP))
     Serial.println("Could not remove failed SD import.");
@@ -831,6 +977,148 @@ void showLicenses(const String &name) {
   }
 }
 
+bool addMappedNames(const char *path, bool manual, std::set<std::string> &names) {
+  DynamicJsonDocument document(65536);
+  bool ok = manual ? readManualMappings(path, document, true)
+                   : readMappings(path, document, true);
+  if (!ok) return false;
+  for (JsonVariant entry : document.as<JsonArray>())
+    names.insert(OfflineData::nameKey(entry["name"].as<const char *>()));
+  return true;
+}
+
+void openManualNames(bool removing) {
+  manualNames.clear();
+  manualPage = 0;
+  ambiguousNames = 0;
+  removingManual = removing;
+  if (removing) {
+    std::set<std::string> names;
+    if (!addMappedNames(MANUAL_PATH, true, names)) {
+      notice("MAPPING ERROR", "CHECK MANUAL BACKUP", ScreenMode::Admin);
+      return;
+    }
+    manualNames.assign(names.begin(), names.end());
+  } else {
+    if (!snapshotReady) {
+      notice("NO CSV DATA", "IMPORT CSV FIRST", ScreenMode::Admin);
+      return;
+    }
+    OfflineData::UnregisteredNames result;
+    if (!addMappedNames(MAP_PATH, false, result.mapped) ||
+        !addMappedNames(MANUAL_PATH, true, result.mapped)) {
+      notice("MAPPING ERROR", "CHECK MAPPINGS", ScreenMode::Admin);
+      return;
+    }
+    if (!readSnapshot(OfflineData::collectUnregistered, &result)) {
+      notice("CSV READ ERROR", "IMPORT AGAIN", ScreenMode::Admin);
+      return;
+    }
+    ambiguousNames = result.ambiguous.size();
+    for (const auto &entry : result.names)
+      if (!result.ambiguous.count(entry.first)) manualNames.push_back(entry.first);
+  }
+  if (manualNames.empty()) {
+    notice(removing ? "NO MANUAL LINKS" : "NO UNREGISTERED",
+           ambiguousNames ? "AMBIGUOUS NAMES - CHECK QC" : "RETURN TO ADMIN",
+           ScreenMode::Admin);
+    return;
+  }
+  mode = ScreenMode::ManualNames;
+}
+
+bool mappingInUse(const char *path, bool manual, const std::string &uid,
+                  const std::string &name, bool &inUse) {
+  DynamicJsonDocument document(65536);
+  bool ok = manual ? readManualMappings(path, document, true)
+                   : readMappings(path, document, true);
+  if (!ok) return false;
+  for (JsonVariant entry : document.as<JsonArray>()) {
+    if (uid == entry["uid"].as<const char *>() ||
+        OfflineData::nameKey(name) == OfflineData::nameKey(entry["name"].as<const char *>())) {
+      inUse = true;
+      break;
+    }
+  }
+  return true;
+}
+
+bool saveManualMappings(JsonDocument &document, String &error) {
+  String bytes;
+  size_t size = measureJson(document);
+  if (size == 0 || size > MAX_MAPPING_BYTES || !bytes.reserve(size + 1) ||
+      serializeJson(document, bytes) != size) {
+    error = "CANNOT SERIALIZE LINKS";
+    return false;
+  }
+  File file = LittleFS.open(MANUAL_TEMP, FILE_WRITE);
+  if (!file) {
+    error = "CANNOT WRITE LINKS";
+    return false;
+  }
+  size_t written = file.write(reinterpret_cast<const uint8_t *>(bytes.c_str()), bytes.length());
+  file.close();
+  if (written != size) error = "INCOMPLETE WRITE";
+  if (error.isEmpty()) {
+    File verify = LittleFS.open(MANUAL_TEMP, FILE_READ);
+    bool same = verify && verify.size() == size;
+    for (size_t i = 0; same && i < size; ++i)
+      same = verify.read() == static_cast<unsigned char>(bytes[i]);
+    if (verify) verify.close();
+    if (!same) error = "LINK VERIFY FAILED";
+  }
+  if (error.isEmpty()) installStaged(UploadKind::Manual, size, error);
+  if (!error.isEmpty() && LittleFS.exists(MANUAL_TEMP) && !LittleFS.remove(MANUAL_TEMP))
+    Serial.println("Could not remove failed manual mapping update.");
+  return error.isEmpty();
+}
+
+bool registerManual(const String &readerUid, const String &name, String &error) {
+  std::string uid = OfflineData::spreadsheetUid(readerUid.c_str());
+  bool inUse = false;
+  if (!mappingInUse(MAP_PATH, false, uid, name.c_str(), inUse) ||
+      !mappingInUse(MANUAL_PATH, true, uid, name.c_str(), inUse)) {
+    error = "MAPPING DATA ERROR";
+    return false;
+  }
+  if (inUse) {
+    error = "CARD OR NAME IN USE";
+    return false;
+  }
+  DynamicJsonDocument document(65536);
+  if (!readManualMappings(MANUAL_PATH, document, true)) {
+    error = "MAPPING DATA ERROR";
+    return false;
+  }
+  JsonArray entries = document.as<JsonArray>();
+  if (entries.size() >= MAX_MAPPINGS) {
+    error = "MANUAL STORE FULL";
+    return false;
+  }
+  JsonObject entry = entries.createNestedObject();
+  entry["uid"] = uid.c_str();
+  entry["name"] = name;
+  return saveManualMappings(document, error);
+}
+
+bool removeManual(const String &name, String &error) {
+  DynamicJsonDocument document(65536);
+  if (!readManualMappings(MANUAL_PATH, document, false)) {
+    error = "MAPPING DATA ERROR";
+    return false;
+  }
+  JsonArray entries = document.as<JsonArray>();
+  for (size_t i = 0; i < entries.size(); ++i) {
+    if (OfflineData::nameKey(name.c_str()) ==
+        OfflineData::nameKey(entries[i]["name"].as<const char *>())) {
+      entries.remove(i);
+      return saveManualMappings(document, error);
+    }
+  }
+  error = "MANUAL LINK NOT FOUND";
+  return false;
+}
+
 void handleTouch(int x, int y) {
   switch (mode) {
     case ScreenMode::Home:
@@ -874,17 +1162,52 @@ void handleTouch(int x, int y) {
       }
       break;
     case ScreenMode::Admin:
-      if (inButton(x, y, 8, 38, 300, 34)) {
+      if (inButton(x, y, 8, 34, 300, 28)) {
+        openManualNames(false);
+      } else if (inButton(x, y, 8, 65, 300, 28)) {
+        openManualNames(true);
+      } else if (inButton(x, y, 8, 96, 300, 28)) {
         if (!startPortal()) notice("WIFI ERROR", "CANNOT START AP", ScreenMode::Admin);
         else mode = ScreenMode::Portal;
-      } else if (inButton(x, y, 8, 76, 300, 34)) {
+      } else if (inButton(x, y, 8, 127, 300, 28)) {
         if (!OFFLINE_SD_IMPORT) notice("SD IMPORT OFF", "ENABLE IN CONFIG.H", ScreenMode::Admin);
         else mode = ScreenMode::SdMenu;
-      } else if (inButton(x, y, 8, 114, 300, 34)) {
+      } else if (inButton(x, y, 8, 158, 300, 28)) {
         if (!calibrateTouch()) notice("CALIBRATION FAILED", "RESTART TO RETRY", ScreenMode::Admin);
         else notice("CALIBRATION SAVED", "TOUCH SCREEN READY", ScreenMode::Admin);
-      } else if (inButton(x, y, 8, 152, 300, 34)) {
+      } else if (inButton(x, y, 8, 189, 300, 28)) {
         mode = ScreenMode::Home;
+      }
+      break;
+    case ScreenMode::ManualNames:
+      if (inButton(x, y, 8, 180, 94, 44)) {
+        if (manualPage > 0) --manualPage;
+      } else if (inButton(x, y, 112, 180, 94, 44)) {
+        mode = ScreenMode::Admin;
+      } else if (inButton(x, y, 216, 180, 94, 44)) {
+        if ((manualPage + 1) * 4 < manualNames.size()) ++manualPage;
+      } else if (x >= 8 && x < 308 && y >= 38 && y < 166 && (y - 38) % 32 < 30) {
+        size_t index = manualPage * 4 + (y - 38) / 32;
+        if (index < manualNames.size()) {
+          selectedName = manualNames[index].c_str();
+          mode = removingManual ? ScreenMode::ConfirmManualRemove : ScreenMode::ConfirmManual;
+        }
+      }
+      break;
+    case ScreenMode::ConfirmManual:
+      if (inButton(x, y, 8, 180, 145, 44)) mode = ScreenMode::ManualNames;
+      else if (inButton(x, y, 164, 180, 145, 44)) mode = ScreenMode::ScanManual;
+      break;
+    case ScreenMode::ScanManual:
+      if (inButton(x, y, 8, 180, 300, 44)) mode = ScreenMode::Admin;
+      break;
+    case ScreenMode::ConfirmManualRemove:
+      if (inButton(x, y, 8, 180, 145, 44)) mode = ScreenMode::ManualNames;
+      else if (inButton(x, y, 164, 180, 145, 44)) {
+        String error;
+        bool ok = removeManual(selectedName, error);
+        notice(ok ? "MANUAL LINK REMOVED" : "REMOVE FAILED",
+               ok ? "BACK UP MANUAL LINKS" : error, ScreenMode::Admin);
       }
       break;
     case ScreenMode::SdMenu:
@@ -996,11 +1319,18 @@ CardPoll pollCard(String &uid) {
 
 void handleCard(const String &uid) {
   tone(BUZZER_PIN, 2000, 100);
+  if (mode == ScreenMode::ScanManual) {
+    String error;
+    bool ok = registerManual(uid, selectedName, error);
+    notice(ok ? "CARD REGISTERED" : "REGISTRATION FAILED",
+           ok ? "BACK UP MANUAL LINKS" : error, ScreenMode::Admin);
+    return;
+  }
   String name;
   bool found = false;
   std::string badgeUid = OfflineData::spreadsheetUid(uid.c_str());
-  if (!LittleFS.exists(MAP_PATH)) {
-    notice("NO BADGE DATA", "IMPORT EXCEL FIRST", ScreenMode::Home);
+  if (!LittleFS.exists(MAP_PATH) && !LittleFS.exists(MANUAL_PATH)) {
+    notice("NO CARD MAPPINGS", "IMPORT OR REGISTER", ScreenMode::Home);
   } else if (!findCard(badgeUid.c_str(), name, found)) {
     notice("MAPPING ERROR", "IMPORT EXCEL AGAIN", ScreenMode::Home);
   } else if (!found) {
@@ -1059,7 +1389,8 @@ void setup() {
     while (true) delay(1000);
   }
   if ((LittleFS.exists(CSV_TEMP) && !LittleFS.remove(CSV_TEMP)) ||
-      (LittleFS.exists(MAP_TEMP) && !LittleFS.remove(MAP_TEMP))) {
+      (LittleFS.exists(MAP_TEMP) && !LittleFS.remove(MAP_TEMP)) ||
+      (LittleFS.exists(MANUAL_TEMP) && !LittleFS.remove(MANUAL_TEMP))) {
     message("STORAGE ERROR", "TEMP FILE CLEANUP FAILED");
     Serial.println("Unable to remove an unfinished update.");
     while (true) delay(1000);
@@ -1101,18 +1432,20 @@ void loop() {
   if (!readerReady && static_cast<long>(millis() - readerRetry) >= 0) {
     readerReady = startReader();
     readerRetry = millis() + 10000;
-    if (mode == ScreenMode::Home) drawScreen();
+    if (mode == ScreenMode::Home || mode == ScreenMode::ScanManual) drawScreen();
   }
-  if (readerReady && mode == ScreenMode::Home) {
+  if (readerReady && (mode == ScreenMode::Home || mode == ScreenMode::ScanManual)) {
     String uid;
     CardPoll result = pollCard(uid);
     if (result == CardPoll::Error) {
       readerReady = false;
       readerRetry = millis() + 10000;
-      notice("READER ERROR", "CHECK PN532", ScreenMode::Home);
+      notice("READER ERROR", "CHECK PN532",
+             mode == ScreenMode::ScanManual ? ScreenMode::Admin : ScreenMode::Home);
       drawScreen();
     } else if (result == CardPoll::Unsupported) {
-      notice("UNSUPPORTED CARD", "CONTACT QC", ScreenMode::Home);
+      notice("UNSUPPORTED CARD", "CONTACT QC",
+             mode == ScreenMode::ScanManual ? ScreenMode::Admin : ScreenMode::Home);
       drawScreen();
     } else if (result == CardPoll::None) {
       if (millis() - lastCardSeen >= 2000) previousUid = "";

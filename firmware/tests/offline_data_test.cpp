@@ -65,6 +65,23 @@ int main(int argc, char **argv) {
   assert(parse(header + rows + "6,W6,Ali,Other,,,Active,Active,Current\n",
                OfflineData::collectLicenses, &ambiguous) == Result::ConsumerError);
   assert(ambiguous.ambiguous);
+  OfflineData::UnregisteredNames unregistered;
+  unregistered.mapped.insert("ALICE");
+  assert(parse(header + rows + "6,W6,Ali,Other,,,Active,Active,Current\n",
+               OfflineData::collectUnregistered, &unregistered) == Result::Ok);
+  assert(unregistered.names.size() == 1 && unregistered.names.count("ALI"));
+  assert(unregistered.ambiguous.count("ALI"));
+  assert(!OfflineData::linksConflict("12345678", "ALI", "12345678", " ali "));
+  assert(OfflineData::linksConflict("12345678", "ALI", "12345678", "BOB"));
+  assert(OfflineData::linksConflict("12345678", "ALI", "87654321", "ALI"));
+  assert(!OfflineData::linksConflict("12345678", "ALI", "87654321", "BOB"));
+  assert(OfflineData::expiryDate("2026-12-31T16:00:00Z") == "2027-01-01");
+  assert(OfflineData::expiryDate("2024-02-28T16:00:00Z") == "2024-02-29");
+  assert(OfflineData::expiryDate("2024-02-29T15:59:59Z") == "2024-02-29");
+  assert(OfflineData::expiryDate("2026-12-31T16:00:00.123Z") == "2027-01-01");
+  assert(OfflineData::expiryDate("2026-02-30").empty());
+  assert(OfflineData::expiryDate("2026-12-31T16:00:00+08:00").empty());
+  assert(OfflineData::expiryDate("").empty());
   assert(OfflineData::validUid("01020304") && OfflineData::validUid("01020304050607") &&
          OfflineData::validUid("0102030405060708090A"));
   assert(!OfflineData::validUid("0102030g") && !OfflineData::validUid("0102"));

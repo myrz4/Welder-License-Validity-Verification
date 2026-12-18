@@ -26,8 +26,9 @@ flowchart LR
 
 The offline mode imports an SP_WOQT CSV over a temporary local Wi-Fi access
 point and stores it in ESP32 flash. An administrator imports the Asiaflex badge
-workbook through the portal to link card UIDs to names; scanning displays the
-imported certificate and continuity statuses. Those statuses are **snapshots, not live validity**:
+workbook through the portal to link card UIDs to names, or registers unlinked
+welders manually on the touchscreen. Scanning displays the imported expiry date
+and certificate and continuity statuses. Those statuses are **snapshots, not live validity**:
 they do not change as time passes. Re-export frequently and have QC verify
 current records. Offline scanning does not require the API or internet.
 

@@ -116,8 +116,11 @@ enabled only while an administrator opens the local maintenance portal.
    Excel**. The browser reads the `Asiaflex` sheet and sends the extracted
    mappings to the scanner; the workbook itself remains on the computer.
    Use a current browser with `DecompressionStream` support. The import
-   replaces all spreadsheet mappings after confirmation; it does not change the
-   CSV. Only rows marked `Active` are used. The UID is the final eight HEX
+   replaces spreadsheet mappings after confirmation; it does not change the
+   CSV or manual links. If a spreadsheet card or name conflicts with a manual
+   link, the entire import is rejected and the conflicting manual name is
+   reported. Review or remove that manual link before retrying.
+   Only rows marked `Active` are used. The UID is the final eight HEX
    digits of a 16-digit value starting with eight zeros; the decimal column
    is not used. For four-byte cards, the PN532's reported byte order is
    reversed to match the workbook; verify this with the actual cards. Invalid
@@ -128,10 +131,19 @@ enabled only while an administrator opens the local maintenance portal.
    variants are rejected. A valid badge without a current matching CSV record
    shows no qualification. Re-import the workbook when badges or names change.
    For an unmatched card, the scanner displays the UID it actually read.
-   Previous manually registered mappings are not used; the workbook must be
-   imported after updating firmware. Protect spreadsheets, flash and mapping
-   downloads as personal data. Scanning shows one qualification at a time;
-   use PREV/NEXT to view the rest. Statuses can be stale and are not authorization.
+   Use **ADMIN > REGISTER CARD** to page through current CSV welders without
+   spreadsheet or manual links. Select a name, verify identity with QC, confirm,
+   and scan the card. Names with ambiguous CSV variants are excluded; identical
+   names cannot be distinguished without another identifier. To correct a
+   mistake, use **REMOVE MANUAL CARD**; this never removes an Excel mapping.
+   Manual links are saved separately and remain after CSV or Excel imports.
+   Download their separate backup from the Wi-Fi portal; its restore replaces
+   all manual links and rejects conflicts with the Excel mappings. Protect all
+   spreadsheets, flash and backups as personal data.
+   Scanning shows one qualification at a time; use PREV/NEXT to view the rest.
+   Expiry dates are shown in Asia/Kuala_Lumpur time for UTC timestamps, or as
+   unavailable if missing or unsupported. Statuses can be stale and are not
+   authorization.
 
 Test imports (including failed and interrupted uploads), backups, power
 cycles, duplicate and changed names, 4/7/10-byte cards, absent reader, card
@@ -154,8 +166,9 @@ so the display and card would both respond. To use SD:
    CARD IMPORT / BACKUP**, select and confirm the CSV. It goes through the
    same validation as Wi-Fi uploads; a failed import keeps the previous data.
    **SAVE MAPPINGS BACKUP** writes a private `mappings-backup.json` for
-   inspection. Badge mappings must be refreshed from the workbook through
-   Wi-Fi; JSON restore is not available. Remove the card after use.
+   inspection; it does not include manual links. Refresh spreadsheet mappings
+   from the workbook and back up manual links through Wi-Fi. Remove the card
+   after use.
 Not hardware-tested.
 
 ## 4. Microsoft List setup (online mode)
