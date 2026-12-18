@@ -4,7 +4,7 @@
 // Set to 0 to use the original online API scanner.
 #define SCANNER_OFFLINE 1
 
-// Offline admin PIN: 6-10 digits. AP password: 12-63 characters.
+// Portal login PIN: 6-10 digits. AP password: 12-63 characters.
 #define OFFLINE_ADMIN_PIN "REPLACE_WITH_ADMIN_PIN"
 #define OFFLINE_AP_PASSWORD "REPLACE_WITH_UNIQUE_AP_PASSWORD"
 

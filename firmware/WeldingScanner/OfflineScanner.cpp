@@ -24,6 +24,8 @@
 #include "OfflineData.h"
 #include "OfflineNfc.h"
 #include "BadgeImport.h"
+#include "PortalPage.h"
+#include "PortalLogo.h"
 #include "Logo.h"
 
 #ifndef OFFLINE_ADMIN_PIN
@@ -488,33 +490,31 @@ void configurePortal() {
       web.requestAuthentication();
       return;
     }
-    String page = F("<!doctype html><meta name='viewport' content='width=device-width'>"
-                    "<title>Scanner maintenance</title><h1>Scanner maintenance</h1>"
-                    "<p>Use a trusted device in a controlled area. HTTP is not end-to-end encrypted.</p>"
-                    "<h2>Import SP_WOQT CSV</h2>"
-                    "<form method='post' enctype='multipart/form-data' action='/csv?token=");
+    String page;
+    if (!page.reserve(strlen_P(PORTAL_HEADER) + strlen_P(PORTAL_AFTER_CSV) +
+                      strlen_P(PORTAL_AFTER_BADGES) + strlen_P(PORTAL_FOOTER) +
+                      3 * portalToken.length() + 1)) {
+      web.send(500, "text/plain", "Cannot allocate maintenance page.");
+      return;
+    }
+    page += FPSTR(PORTAL_HEADER);
     page += portalToken;
-    page += F("'><input type='file' name='file' accept='.csv' required>"
-              "<button>Import CSV</button></form>"
-              "<h2>Import Asiaflex badge workbook</h2>"
-              "<p>Use the original .xlsx file. This replaces spreadsheet mappings, "
-              "but preserves manual mappings and rejects conflicts. "
-              "Only active, unambiguous records with a valid HEX badge are imported. "
-              "Your browser processes the workbook; the scanner stores the resulting mappings.</p>"
-              "<form id='badge-form' action='/badges?token=");
+    page += FPSTR(PORTAL_AFTER_CSV);
     page += portalToken;
-    page += F("'><input type='file' name='file' accept='.xlsx' required>"
-              "<button>Import Excel</button></form><pre id='badge-result'></pre>"
-              "<p>Keep mapping downloads private.</p><a href='/backup'>Download badge mappings</a>"
-              "<h2>Manual mapping backup</h2><a href='/manual-backup'>Download manual mappings</a>"
-              "<form method='post' enctype='multipart/form-data' action='/manual-restore?token=");
+    page += FPSTR(PORTAL_AFTER_BADGES);
     page += portalToken;
-    page += F("'><input name='confirm' placeholder='Type RESTORE' pattern='RESTORE' required>"
-              "<input type='file' name='file' accept='.json' required>"
-              "<button>Restore manual mappings</button></form>"
-              "<script src='/badge-import.js' defer></script>");
+    page += FPSTR(PORTAL_FOOTER);
     web.sendHeader("Cache-Control", "no-store");
     web.send(200, "text/html", page);
+  });
+  web.on("/technipfmc.webp", HTTP_GET, []() {
+    if (!authorized()) {
+      web.requestAuthentication();
+      return;
+    }
+    web.sendHeader("Cache-Control", "no-store");
+    web.send_P(200, PSTR("image/webp"), reinterpret_cast<PGM_P>(PORTAL_LOGO),
+               sizeof(PORTAL_LOGO));
   });
   web.on("/csv", HTTP_POST, []() { finishUpload(UploadKind::Csv); },
          []() { uploadChunk(UploadKind::Csv); });
@@ -608,13 +608,13 @@ void stopPortal() {
 }
 
 enum class ScreenMode {
-  Home, Pin, Admin, ManualNames, ConfirmManual, ScanManual, ConfirmManualRemove,
+  Home, Admin, ManualNames, ConfirmManual, ScanManual, ConfirmManualRemove,
   Licenses, Portal, Notice, SdMenu, SdFiles, ConfirmSd
 };
 ScreenMode mode = ScreenMode::Home;
 ScreenMode noticeReturn = ScreenMode::Home;
 String noticeHeading, noticeDetail;
-String pinEntry, selectedName;
+String selectedName;
 bool removingManual = false;
 std::vector<std::string> manualNames;
 size_t manualPage = 0;
@@ -670,17 +670,6 @@ void drawScreen() {
       display.setTextDatum(TL_DATUM);
       button(65, 185, 190, 40, "ADMIN");
       break;
-    case ScreenMode::Pin: {
-      title("ADMIN PIN");
-      String masked = "PIN: ";
-      for (size_t i = 0; i < pinEntry.length(); ++i) masked += '*';
-      display.drawString(masked, 8, 28, 2);
-      const char *keys[] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", "CLR", "0", "OK"};
-      for (int i = 0; i < 12; ++i)
-        button(8 + (i % 3) * 102, 48 + (i / 3) * 35, 96, 32, keys[i]);
-      button(8, 195, 300, 35, "CANCEL");
-      break;
-    }
     case ScreenMode::Admin:
       title("ADMIN MENU");
       button(8, 34, 300, 28, "REGISTER CARD");
@@ -1123,42 +1112,9 @@ void handleTouch(int x, int y) {
   switch (mode) {
     case ScreenMode::Home:
       if (inButton(x, y, 65, 185, 190, 40)) {
-        pinEntry = "";
-        mode = ScreenMode::Pin;
-      }
-      break;
-    case ScreenMode::Pin:
-      if (inButton(x, y, 8, 195, 300, 35)) {
-        pinEntry = "";
-        mode = ScreenMode::Home;
-        break;
-      }
-      if (y >= 48 && y < 188 && x >= 8 && x < 308) {
-        int col = (x - 8) / 102;
-        int row = (y - 48) / 35;
-        if (col >= 3 || row >= 4 || (x - 8) % 102 >= 96 || (y - 48) % 35 >= 32) break;
-        int key = row * 3 + col;
-        if (key == 9) pinEntry = "";
-        else if (key == 11) {
-          if (pinBlockedUntil && static_cast<long>(millis() - pinBlockedUntil) < 0) {
-            notice("ADMIN LOCKED", "WAIT 30 SECONDS", ScreenMode::Pin);
-          } else if (pinEntry == OFFLINE_ADMIN_PIN) {
-            pinFailures = 0;
-            pinBlockedUntil = 0;
-            adminSession = true;
-            adminLastActivity = millis();
-            mode = ScreenMode::Admin;
-          } else {
-            if (++pinFailures >= 5) {
-              pinFailures = 0;
-              pinBlockedUntil = millis() + 30000;
-            }
-            notice("INCORRECT PIN", "TRY AGAIN", ScreenMode::Pin);
-          }
-          pinEntry = "";
-        } else if (pinEntry.length() < 10) {
-          pinEntry += static_cast<char>(key == 10 ? '0' : '1' + key);
-        }
+        adminSession = true;
+        adminLastActivity = millis();
+        mode = ScreenMode::Admin;
       }
       break;
     case ScreenMode::Admin:
@@ -1425,7 +1381,7 @@ void loop() {
   }
   if (adminSession && !portalActive && millis() - adminLastActivity >= 120000) {
     adminSession = false;
-    notice("ADMIN SESSION ENDED", "ENTER PIN AGAIN", ScreenMode::Home);
+    notice("ADMIN SESSION ENDED", "OPEN ADMIN AGAIN", ScreenMode::Home);
     drawScreen();
   }
   if (mode == ScreenMode::Home) adminSession = false;

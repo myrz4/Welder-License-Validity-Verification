@@ -73,7 +73,9 @@ enabled only while an administrator opens the local maintenance portal.
    `OFFLINE_ADMIN_PIN` to a unique 6-10 digit PIN and `OFFLINE_AP_PASSWORD` to
    a unique 12-63 character Wi-Fi password. Do not commit or share the file.
    Keep the existing PN532, setup button and buzzer pin settings correct.
-   The online API settings are unused in offline mode. The PIN and Wi-Fi
+   The online API settings are unused in offline mode. The PIN protects the
+   Wi-Fi portal login, not the touchscreen admin menu. Anyone with physical
+   access can register or remove manual links and start the portal. The PIN and Wi-Fi
    password do not protect against a person with physical access to unprotected
    flash or the USB programming port.
 3. Select the ESP32-S3 board, actual 16 MB flash size, OPI PSRAM if present,
@@ -93,7 +95,7 @@ enabled only while an administrator opens the local maintenance portal.
 5. On first startup, use the stylus to tap the four calibration crosses.
    Calibration is saved in NVS. To recalibrate, press BOOT after the STARTING
    screen appears, or use the admin menu. Never hold GPIO0 low during reset.
-6. On the touchscreen, select **ADMIN**, enter the PIN and choose **IMPORT /
+6. On the touchscreen, select **ADMIN** and choose **IMPORT /
    BACKUP**. Connect a phone or computer to the displayed access point using
    the configured Wi-Fi password. Open the IP address displayed on the screen
    (normally `http://192.168.4.1`), log in as `admin` with the PIN, and upload

@@ -38,6 +38,7 @@ not the welder. A VALID or EXPIRING SOON screen is not authorization to weld.
 QC must independently verify identity and job-specific qualification; obtain
 security, electrical and operational acceptance before deployment. An API key
 stored in firmware can be extracted without hardware protection.
+The offline touchscreen admin menu is not PIN-protected; control physical access.
 
 ## 2. Rules
 
